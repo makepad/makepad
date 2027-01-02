@@ -384,7 +384,7 @@ impl LiveFrameView {
         // The instance update checks only the area, so it runs only once
         // the uniform update proved the call is still exactly this shader's.
         if self.draw_frame.draw_vars.update_uniforms_on_area(cx, area) {
-            self.draw_frame.draw_vars.update_instance_area_value(cx, &[live_id!(ready)]);
+            self.draw_frame.draw_vars.update_instance_area_value(cx, &[id!(ready)]);
         }
     }
 }

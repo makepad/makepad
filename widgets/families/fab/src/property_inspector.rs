@@ -722,13 +722,13 @@ impl PropertyInspector {
 
     fn template_for(&self, kind: PropKind) -> LiveId {
         match kind {
-            PropKind::Number if self.wide_numbers => live_id!(row_number_wide),
-            PropKind::Number => live_id!(row_number),
-            PropKind::Text => live_id!(row_text),
-            PropKind::Bool => live_id!(row_bool),
-            PropKind::Color => live_id!(row_color),
-            PropKind::Choice => live_id!(row_choice),
-            PropKind::Info => live_id!(row_info),
+            PropKind::Number if self.wide_numbers => id!(row_number_wide),
+            PropKind::Number => id!(row_number),
+            PropKind::Text => id!(row_text),
+            PropKind::Bool => id!(row_bool),
+            PropKind::Color => id!(row_color),
+            PropKind::Choice => id!(row_choice),
+            PropKind::Info => id!(row_info),
         }
     }
 
@@ -768,8 +768,8 @@ impl PropertyInspector {
         let Some(prop) = self.props.get(index).cloned() else {
             return;
         };
-        row.child(live_id!(name)).set_text(cx, label_of(&prop));
-        let field = row.child(live_id!(value));
+        row.child(id!(name)).set_text(cx, label_of(&prop));
+        let field = row.child(id!(value));
         match kind {
             PropKind::Number => {
                 let value = prop.value.trim().parse::<f64>().unwrap_or(0.0);
@@ -895,7 +895,7 @@ impl Widget for PropertyInspector {
             match row {
                 InspectorRow::Heading { group, count, open } => {
                     let Some((widget, _)) =
-                        self.item(cx.cx.cx, heading_key(group), live_id!(row_heading))
+                        self.item(cx.cx.cx, heading_key(group), id!(row_heading))
                     else {
                         continue;
                     };
@@ -960,7 +960,7 @@ impl Widget for PropertyInspector {
                 }
                 InspectorRow::Field { index, kind } => {
                     let field = match self.items.get(&field_key(*index)) {
-                        Some(item) => item.widget.child(live_id!(value)),
+                        Some(item) => item.widget.child(id!(value)),
                         None => continue,
                     };
                     let Some(action) = actions.find_widget_action(field.widget_uid()) else {

@@ -1231,7 +1231,7 @@ impl EaseEditor {
             }
             curve.set_home(self.home);
         }
-        for (i, id) in [live_id!(x1), live_id!(y1), live_id!(x2), live_id!(y2)]
+        for (i, id) in [id!(x1), id!(y1), id!(x2), id!(y2)]
             .into_iter()
             .enumerate()
         {

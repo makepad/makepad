@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 
 use crate::{
-    makepad_derive_widget::*, makepad_draw::*, widget::*, widget_tree::CxWidgetExt,
+    makepad_derive_widget::*, makepad_draw::*, scan::ScanSpawned, widget::*, widget_tree::CxWidgetExt,
     WidgetMatchEvent, WindowAction,
 };
 
@@ -48,9 +47,9 @@ script_mod! {
 /// fn setup_adaptive_view(cx: &mut Cx) {;
 ///     self.adaptive_view(ids!(adaptive)).set_variant_selector(|cx, parent_size| {
 ///         if cx.display_context.screen_size.x >= 1280.0 {
-///             live_id!(Desktop)
+///             id!(Desktop)
 ///         } else {
-///             live_id!(Mobile)
+///             id!(Mobile)
 ///         }
 ///     });
 /// }
@@ -86,7 +85,7 @@ pub struct AdaptiveView {
     /// A map of previously active widgets that are not currently being displayed.
     /// Only used when `retain_unused_variants` is true.
     #[rust]
-    previously_active_widgets: HashMap<LiveId, WidgetVariant>,
+    previously_active_widgets: FastHashMap<LiveId, WidgetVariant>,
 
     /// A map of templates that are used to create the active widget.
     #[rust]
@@ -110,6 +109,10 @@ pub struct AdaptiveView {
     /// setting up a custom selector, so we should create a default widget.
     #[rust]
     has_custom_templates: bool,
+
+    /// A collect run's copy of every variant, drawn with the active one (see `crate::scan`).
+    #[rust]
+    scan_spawned: ScanSpawned,
 
     /// The most recent size of the parent.
     #[rust]
@@ -220,7 +223,7 @@ impl ScriptHook for AdaptiveView {
             let template_value: ScriptValue = template_ref.as_object().into();
             let widget_ref = WidgetRef::script_from_value_scoped(vm, scope, template_value);
             self.active_widget = Some(WidgetVariant {
-                template_id: live_id!(Desktop),
+                template_id: id!(Desktop),
                 widget_ref,
             });
         }
@@ -233,6 +236,11 @@ impl Widget for AdaptiveView {
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
         node.role = a11y_tree::Role::Generic;
+    }
+
+    /// Spawns every variant: a run at one window size shows only one of them.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -257,6 +265,7 @@ impl Widget for AdaptiveView {
         if let Some(active_widget) = self.active_widget.as_mut() {
             active_widget.widget_ref.draw_walk(cx, scope, walk)?;
         }
+        self.scan_spawned.draw(cx, scope);
 
         DrawStep::done()
     }
@@ -360,9 +369,9 @@ impl AdaptiveView {
                 cx.display_context.is_desktop_width(parent_size.x)
             };
             if is_desktop {
-                live_id!(Desktop)
+                id!(Desktop)
             } else {
-                live_id!(Mobile)
+                id!(Mobile)
             }
         });
     }

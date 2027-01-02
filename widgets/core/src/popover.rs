@@ -596,10 +596,7 @@ pub struct Popover {
     close_timer: Timer,
     /// Where key focus was when this opened; it goes back there on close.
     #[rust]
-    focus_before: Area,
-    /// Whether the user gave `focus_before` its focus, so it gets it back the same way.
-    #[rust]
-    is_focus_before_from_user: bool,
+    focus_before: SavedKeyFocus,
     /// Focus is to move into the content at the next draw, when its areas
     /// exist.
     #[rust]
@@ -791,8 +788,7 @@ impl Popover {
         self.stop_timers(cx);
         self.refresh_anchor(cx);
         self.open = true;
-        self.focus_before = cx.key_focus();
-        self.is_focus_before_from_user = cx.has_key_focus_from_user(self.focus_before);
+        self.focus_before = cx.save_key_focus();
         if self.owns_pointer() {
             if from_press {
                 self.lock_pending = true;
@@ -838,16 +834,15 @@ impl Popover {
             }
             self.lock_pending = false;
             // Key focus goes back where it came from, or to the anchor when
-            // nothing held it.
-            // What held it may have drawn again while this was open: follow it to its handle now.
+            // nothing held it or what did is no longer drawn.
             self.focus_trap.end(cx);
-            let before = crate::modal::area_after_redraws(cx, self.focus_before);
+            let (before, is_from_user) = std::mem::take(&mut self.focus_before).get(cx);
             let back = if before.is_empty() {
                 self.view.area()
             } else {
                 before
             };
-            cx.restore_key_focus(back, self.is_focus_before_from_user);
+            cx.restore_key_focus(back, is_from_user);
         }
         self.redraw_all(cx);
         let uid = self.widget_uid();
@@ -1078,8 +1073,8 @@ impl Widget for Popover {
             let pointer = self.arrow.then(|| {
                 let mut border_size = [0.0f32];
                 let mut border_radius = [0.0f32];
-                self.draw_panel.get_uniform(cx, live_id!(border_size), &mut border_size);
-                self.draw_panel.get_uniform(cx, live_id!(border_radius), &mut border_radius);
+                self.draw_panel.get_uniform(cx, id!(border_size), &mut border_size);
+                self.draw_panel.get_uniform(cx, id!(border_radius), &mut border_radius);
                 PanelPointer {
                     arrow_size: self.arrow_size,
                     border_size: border_size[0] as f64,
@@ -1515,17 +1510,14 @@ impl ConfirmPopoverRef {
 #[derive(Default)]
 pub struct FocusTrap {
     area: Area,
-    restore: Area,
-    /// Whether the user gave `restore` its focus, so it gets it back the same way.
-    is_restore_from_user: bool,
+    restore: SavedKeyFocus,
     active: bool,
 }
 
 impl FocusTrap {
     /// Start trapping inside `area`, remembering where focus is now.
     pub fn begin(&mut self, cx: &mut Cx, area: Area) {
-        self.restore = cx.key_focus();
-        self.is_restore_from_user = cx.has_key_focus_from_user(self.restore);
+        self.restore = cx.save_key_focus();
         self.area = area;
         self.active = true;
     }
@@ -1542,9 +1534,9 @@ impl FocusTrap {
             return;
         }
         self.active = false;
-        let restore = crate::modal::area_after_redraws(cx, self.restore);
+        let (restore, is_from_user) = std::mem::take(&mut self.restore).get(cx);
         if !restore.is_empty() {
-            cx.restore_key_focus(restore, self.is_restore_from_user);
+            cx.restore_key_focus(restore, is_from_user);
         }
     }
 
@@ -1681,7 +1673,7 @@ mod tests {
         popover.open = true;
         popover.lock_pending = true;
         let touch: crate::event::DigitId = live_id_num!(touch, 5).into();
-        let mouse: crate::event::DigitId = live_id!(mouse).into();
+        let mouse: crate::event::DigitId = id!(mouse).into();
         let other = finger_cancel(&mut cx, touch, crate::event::DigitDevice::Touch { uid: 5 }, true);
         popover.handle_event(&mut cx, &other, &mut Scope::empty());
         assert!(popover.lock_pending, "another finger's cancel took the lock");

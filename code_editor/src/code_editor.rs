@@ -995,17 +995,17 @@ impl CodeEditor {
         self.draw_span_washes(cx, session);
         self.draw_find_layer(cx, session);
         for vars in [&mut self.draw_cursor.draw_vars, &mut self.draw_cursor_bg.draw_vars, &mut self.draw_selection.draw_vars] {
-            vars.set_dyn_instance(cx, live_id!(content_opacity), &[self.content_opacity]);
+            vars.set_dyn_instance(cx, id!(content_opacity), &[self.content_opacity]);
         }
         if self.driven {
             for vars in [&mut self.draw_cursor.draw_vars, &mut self.draw_cursor_bg.draw_vars] {
-                vars.set_dyn_instance(cx, live_id!(focus), &[1.0]);
+                vars.set_dyn_instance(cx, id!(focus), &[1.0]);
             }
-            self.draw_cursor.draw_vars.set_dyn_instance(cx, live_id!(blink), &[0.0]);
+            self.draw_cursor.draw_vars.set_dyn_instance(cx, id!(blink), &[0.0]);
         }
         if self.document_read_only {
             // Diff documents allow a steady navigation caret, including deletions.
-            self.draw_cursor.draw_vars.set_dyn_instance(cx, live_id!(blink), &[0.0]);
+            self.draw_cursor.draw_vars.set_dyn_instance(cx, id!(blink), &[0.0]);
         }
         self.draw_cursor.begin_many_instances(cx);
 

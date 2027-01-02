@@ -2,6 +2,7 @@
 //! dropping the last widget also drops (and reaps) the host.
 use crate::makepad_draw::*;
 use crate::makepad_platform::native_layer::NativeLayerOperation;
+use crate::makepad_platform::web_reach::WebReach;
 
 pub(crate) struct WebFrame {
     pub texture: Texture,
@@ -12,6 +13,7 @@ pub(crate) struct WebFrame {
 mod native {
     use super::*;
     use crate::HostGrants;
+    use crate::makepad_platform::web_reach::WebLoad;
     use makepad_browser_view::{BrowserViews, ViewId, ViewOp};
     use std::{cell::RefCell, rc::{Rc, Weak}};
 
@@ -33,10 +35,16 @@ mod native {
         realized: bool,
         hidden: bool,
         size: Option<(Vec2d, f64)>,
+        reach: WebReach,
+    }
+
+    /// What becomes of windows that a page asked for: this view goes there, as far as it may.
+    pub(super) fn follow_popups(urls: Vec<String>, reach: &WebReach) -> impl Iterator<Item = ViewOp> + '_ {
+        urls.into_iter().filter(|url| reach.allows(url, WebLoad::Page)).map(|url| ViewOp::Navigate { url })
     }
 
     impl TexturedWebView {
-        pub fn open(&mut self, cx: &mut Cx, url: &str) {
+        pub fn open(&mut self, cx: &mut Cx, url: &str, reach: &WebReach) {
             if self.attempted || !cx.script_data.std.has_grant(HostGrants::NATIVE_LAYERS) {
                 return;
             }
@@ -51,7 +59,8 @@ mod native {
                 cx.global::<Host>().0 = Rc::downgrade(&shared);
                 shared
             });
-            self.view = shared.borrow_mut().views.open(url, false, 0x0000_0000);
+            self.view = shared.borrow_mut().views.open_within(url, false, 0x0000_0000, reach.clone());
+            self.reach = reach.clone();
             if let Some(view) = self.view.filter(|_| self.hidden) {
                 shared.borrow_mut().views.send(view, ViewOp::Hidden { on: true });
             }
@@ -100,11 +109,17 @@ mod native {
             // WebView has no tab strip. Requests for a new window navigate
             // this view, as a single embedded page; console output stays in
             // the engine log rather than accumulating in an unread queue.
-            for url in host.views.take_popups(view) {
-                host.views.send(view, ViewOp::Navigate { url });
+            for op in follow_popups(host.views.take_popups(view), &self.reach) {
+                host.views.send(view, op);
             }
             host.views.take_console(view);
             events
+        }
+
+        /// Addresses outside its reach that the page was to go to.
+        pub fn take_refused(&mut self) -> Vec<String> {
+            let (Some(host), Some(view)) = (&self.host, self.view) else { return Vec::new() };
+            host.borrow_mut().views.take_refused(view)
         }
 
         pub fn frame(&mut self, cx: &mut Cx, size: Vec2d, dpi: f64) -> Option<WebFrame> {
@@ -202,15 +217,31 @@ pub(crate) struct TexturedWebView;
 
 #[cfg(target_arch = "wasm32")]
 impl TexturedWebView {
-    pub fn open(&mut self, _cx: &mut Cx, _url: &str) {}
+    pub fn open(&mut self, _cx: &mut Cx, _url: &str, _reach: &WebReach) {}
     pub fn is_open(&self) -> bool { false }
     #[cfg(test)]
     pub(crate) fn was_attempted(&self) -> bool { false }
     pub fn handle_event(&mut self, _cx: &mut Cx, _event: &Event) -> bool { false }
     pub fn events(&mut self, _previous: &crate::web_view::WebViewState) -> Vec<NativeLayerEventKind> { Vec::new() }
+    pub fn take_refused(&mut self) -> Vec<String> { Vec::new() }
     pub fn frame(&mut self, _cx: &mut Cx, _size: Vec2d, _dpi: f64) -> Option<WebFrame> { None }
     pub fn send(&mut self, _op: &NativeLayerOperation) {}
     pub fn set_hidden(&mut self, _hidden: bool) {}
     pub fn forward_hit(&mut self, _cx: &mut Cx, _hit: &Hit, _rect: Rect) {}
     pub fn close(&mut self, _cx: &mut Cx) {}
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use makepad_browser_view::ViewOp;
+
+    #[test]
+    fn a_page_opens_no_window_outside_its_reach() {
+        let asked = || ["https://example.com/a", "http://127.0.0.1:8124/", "http://localhost.localdomain/", "file:///etc/passwd", "http://localhost:3000/b"].map(String::from).to_vec();
+        let followed = |reach: &WebReach| native::follow_popups(asked(), reach).map(|op| match op { ViewOp::Navigate { url } => url, op => panic!("{op:?}") }).collect::<Vec<_>>();
+        assert_eq!(followed(&WebReach::Public), ["https://example.com/a"]);
+        assert_eq!(followed(&WebReach::PublicAnd { origin: "http://localhost:3000/".into() }), ["https://example.com/a", "http://localhost:3000/b"]);
+        assert_eq!(followed(&WebReach::Any), asked());
+    }
 }

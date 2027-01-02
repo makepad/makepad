@@ -2,6 +2,7 @@ use {
     super::{
         font::{is_colour_emoji, Font, FontId, GlyphId},
         font_family::FontDiagnostics,
+        lru::LruList,
         slice::SliceExt,
         substr::Substr,
     },
@@ -9,7 +10,7 @@ use {
     fxhash::FxHashMap,
     harfrust::UnicodeBuffer,
     std::{
-        collections::{BTreeMap, HashSet},
+        collections::HashSet,
         hash::{Hash, Hasher},
         mem,
         ops::Range,
@@ -115,18 +116,15 @@ pub struct Shaper {
     cached_features_source: Vec<(u32, u32)>,
     cached_features: Vec<harfrust::Feature>,
     cache_size: usize,
-    cache_tick: u64,
     cached_results: FxHashMap<ShapeParams, CachedShape>,
-    cache_lru_order: BTreeMap<u64, ShapeParams>,
+    cache_lru_order: LruList<ShapeParams>,
 }
 
-/// A shaping cache entry, tracked with the tick it was last used at.
-///
-/// Hits only update `last_used`, so its registration in `Shaper::cache_lru_order` can be older.
+/// A shaping cache entry, tracked with its slot in `Shaper::cache_lru_order`.
 #[derive(Debug)]
 struct CachedShape {
     result: Rc<ShapedText>,
-    last_used: u64,
+    slot: u32,
 }
 
 impl Shaper {
@@ -155,19 +153,23 @@ impl Shaper {
             cached_features_source: Vec::new(),
             cached_features: Vec::new(),
             cache_size: settings.cache_size,
-            cache_tick: 0,
             cached_results: FxHashMap::with_capacity_and_hasher(
                 settings.cache_size,
                 Default::default(),
             ),
-            cache_lru_order: BTreeMap::new(),
+            cache_lru_order: LruList::default(),
         }
     }
 
     pub fn evict_font(&mut self, id: FontId) {
-        let keep = |params: &ShapeParams| !params.fonts.iter().any(|f| f.id() == id);
-        self.cached_results.retain(|params, _| keep(params));
-        self.cache_lru_order.retain(|_, params| keep(params));
+        let order = &mut self.cache_lru_order;
+        self.cached_results.retain(|params, entry| {
+            let keep = !params.fonts.iter().any(|f| f.id() == id);
+            if !keep {
+                order.remove(entry.slot);
+            }
+            keep
+        });
     }
 
     pub fn get_or_shape(&mut self, params: ShapeParams) -> Rc<ShapedText> {
@@ -181,39 +183,27 @@ impl Shaper {
         get_shaped_text: impl FnOnce(&mut Self, &ShapeParams) -> Option<Rc<ShapedText>>,
     ) -> Rc<ShapedText> {
         if self.cache_size == 0 {
-            return get_shaped_text(self, &params).unwrap_or_else(|| Rc::new(self.shape(params)));
+            return get_shaped_text(self, &params).unwrap_or_else(|| Rc::new(self.shape(&params)));
         }
-        if let Some(entry) = self.cached_results.get_mut(&params) {
+        if let Some(entry) = self.cached_results.get(&params) {
             // Refresh recency so the hot working set of words survives
             // eviction while scrolling through varied text.
-            self.cache_tick += 1;
-            entry.last_used = self.cache_tick;
+            self.cache_lru_order.touch(entry.slot);
             return entry.result.clone();
         }
         while self.cached_results.len() >= self.cache_size {
-            let Some((tick, key)) = self.cache_lru_order.pop_first() else {
+            let Some(key) = self.cache_lru_order.pop_front() else {
                 break;
             };
-            if let Some(entry) = self.cached_results.get(&key) {
-                // It was used since we registered it, so it goes back in under its last use.
-                if entry.last_used != tick {
-                    self.cache_lru_order.insert(entry.last_used, key);
-                    continue;
-                }
-            }
             self.cached_results.remove(&key);
         }
-        let cache_key = params.clone();
-        let result = get_shaped_text(self, &params).unwrap_or_else(|| Rc::new(self.shape(params)));
-        self.cache_tick += 1;
-        self.cache_lru_order.insert(self.cache_tick, cache_key.clone());
-        self.cached_results.insert(
-            cache_key,
-            CachedShape {
-                result: result.clone(),
-                last_used: self.cache_tick,
-            },
-        );
+        let result = get_shaped_text(self, &params).unwrap_or_else(|| Rc::new(self.shape(&params)));
+        let slot = self.cache_lru_order.push_back(params.clone());
+        let entry = CachedShape { result: result.clone(), slot };
+        // `get_shaped_text` has the shaper, so it can have cached these params itself.
+        if let Some(old) = self.cached_results.insert(params, entry) {
+            self.cache_lru_order.remove(old.slot);
+        }
         result
     }
 
@@ -240,7 +230,7 @@ impl Shaper {
         if !is_definitely_ltr(text) || !has_glyphs() {
             return None;
         }
-        let shaped_text = self.shape(params);
+        let shaped_text = self.shape(&params);
         shaped_text
             .glyphs
             .iter()
@@ -248,7 +238,7 @@ impl Shaper {
             .then_some(shaped_text)
     }
 
-    fn shape(&mut self, params: ShapeParams) -> ShapedText {
+    fn shape(&mut self, params: &ShapeParams) -> ShapedText {
         let mut glyphs = Vec::new();
         // Tracking pulls a ligature's letters apart, but a ligature is one glyph with one advance:
         // the spacing lands after the pair and the ligature draws wrong or not at all. As in CSS,
@@ -277,7 +267,7 @@ impl Shaper {
             // pass and vec allocations for the common case of ASCII / Latin /
             // Greek / Cyrillic / CJK / emoji text.
             if is_definitely_ltr(text) {
-                self.shape_run(&params, features, Direction::Ltr, 0..text.len(), &mut glyphs);
+                self.shape_run(params, features, Direction::Ltr, 0..text.len(), &mut glyphs);
             } else {
                 // The text contains at least one possibly-RTL character, so
                 // run the Unicode Bidirectional Algorithm to resolve embedding
@@ -294,7 +284,7 @@ impl Shaper {
                     // (e.g. isolated presentation-form characters), so a
                     // single LTR shape call is still correct and avoids the
                     // visual_runs allocation.
-                    self.shape_run(&params, features, Direction::Ltr, 0..text.len(), &mut glyphs);
+                    self.shape_run(params, features, Direction::Ltr, 0..text.len(), &mut glyphs);
                 } else {
                     // `visual_runs` returns level runs in visual (left-to-right)
                     // order, so appending each run's shaped glyphs in iteration
@@ -306,7 +296,7 @@ impl Shaper {
                         } else {
                             Direction::Ltr
                         };
-                        self.shape_run(&params, features, direction, run.clone(), &mut glyphs);
+                        self.shape_run(params, features, direction, run.clone(), &mut glyphs);
                     }
                 }
             }
@@ -326,7 +316,7 @@ impl Shaper {
         }
 
         ShapedText {
-            text: params.text,
+            text: params.text.clone(),
             width_in_ems: glyphs.iter().map(|glyph| glyph.advance_in_ems).sum(),
             glyphs,
         }
@@ -801,7 +791,7 @@ mod tests {
         ));
         let mut shaper = Shaper::new(Settings { cache_size: 4 });
         let shape = |shaper: &mut Shaper, spacing: f32| {
-            shaper.shape(ShapeParams {
+            shaper.shape(&ShapeParams {
                 text: "Offline".into(),
                 fonts: Rc::from(vec![font.clone()]),
                 direction: Direction::Ltr,
@@ -817,6 +807,47 @@ mod tests {
         assert!(plain.glyphs.len() < 7, "the font ligates fl without spacing (the test's premise)");
         let clusters: Vec<usize> = spaced.glyphs.iter().map(|g| g.cluster).collect();
         assert_eq!(clusters, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// The cache drops the text used longest ago, a hit counting as a use, and its recency list
+    /// holds the same texts as the cache whatever leaves it.
+    #[test]
+    fn the_cache_evicts_the_least_recently_used_text() {
+        use crate::text::{font_face::FontFace, layouter, rasterizer::Rasterizer};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources/IBMPlexSans-Text.ttf");
+        let bytes = makepad_platform::HostBuf::from_file_mmap_or_read(path).unwrap();
+        let rasterizer = Rc::new(RefCell::new(Rasterizer::new(layouter::Settings::default().loader.rasterizer)));
+        let font = |id: u64| Rc::new(Font::new(
+            FontId::from(id), rasterizer.clone(), FontFace::from_data_and_index(bytes.clone(), 0).unwrap(), 0.0, 0.0,
+        ));
+        let fonts: [Rc<[Rc<Font>]>; 2] = [Rc::from([font(1)]), Rc::from([font(2)])];
+        let params = |text: &str, font: usize| ShapeParams {
+            text: text.into(), fonts: fonts[font].clone(), direction: Direction::Ltr,
+            letter_spacing: Ems(0.0), word_spacing: Ems(0.0), features: Rc::default(), diagnostics: Rc::default(),
+        };
+        let mut shaper = Shaper::new(Settings { cache_size: 3 });
+        let cached = |shaper: &Shaper| {
+            assert_eq!(shaper.cache_lru_order.len(), shaper.cached_results.len());
+            ["a", "b", "c", "d", "e"].into_iter().filter(|text| shaper.is_cached(&params(text, usize::from(*text == "b")))).collect::<String>()
+        };
+        let a = shaper.get_or_shape(params("a", 0));
+        shaper.get_or_shape(params("b", 1));
+        shaper.get_or_shape(params("c", 0));
+        assert!(Rc::ptr_eq(&a, &shaper.get_or_shape(params("a", 0))), "a hit returns the cached shape");
+        shaper.get_or_shape(params("d", 0));
+        assert_eq!(cached(&shaper), "acd", "b was used longest ago");
+        shaper.get_or_shape(params("b", 1));
+        assert_eq!(cached(&shaper), "abd");
+
+        shaper.evict_font(FontId::from(2));
+        assert_eq!(cached(&shaper), "ad", "only the evicted font's text goes");
+        // a text cached while it is being shaped replaces itself
+        shaper.get_or_shape_with(params("e", 0), |shaper, params| Some(shaper.get_or_shape(params.clone())));
+        assert_eq!(cached(&shaper), "ade");
+        shaper.get_or_shape(params("c", 0));
+        assert_eq!(cached(&shaper), "cde", "the order survives all of it");
+        shaper.evict_font(FontId::from(1));
+        assert_eq!(cached(&shaper), "");
     }
 
     #[test]
@@ -840,8 +871,8 @@ mod tests {
         let mut disabled = Shaper::new_with_web_fallback(
             Settings { cache_size: 0 }, Rc::new(RefCell::new(WebFallbackTable::default())),
         );
-        let expected = disabled.shape(params.clone());
-        let actual = shaper.shape(params);
+        let expected = disabled.shape(&params);
+        let actual = shaper.shape(&params);
         assert!(actual.glyphs.iter().any(|g| g.id == 0));
         assert_eq!(actual.width_in_ems, expected.width_in_ems);
         assert_eq!(actual.glyphs.len(), expected.glyphs.len());

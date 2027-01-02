@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use crate::{
     cx_2d::Cx2d,
     makepad_platform::*,
@@ -6825,11 +6827,11 @@ impl Layout {
 impl LiveHook for Flow {
     fn skip_apply(&mut self, _cx: &mut Cx, _apply: &Apply, index: usize, nodes: &[LiveNode]) -> Option<usize> {
         match &nodes[index].value {
-            LiveValue::BareEnum(live_id!(Right))=>{
+            LiveValue::BareEnum(id!(Right))=>{
                 *self = Self::right();
                 Some(index + 1)
             }
-            LiveValue::BareEnum(live_id!(RightWrap))=>{
+            LiveValue::BareEnum(id!(RightWrap))=>{
                 *self = Self::right_wrap();
                 Some(index + 1)
             }
@@ -6845,7 +6847,7 @@ impl LiveHook for Size {
                 fn last_keyframe_value_from_array(index: usize, nodes: &[LiveNode]) -> Option<usize> {
                     if let Some(index) = nodes.last_child(index) {
                         if nodes[index].value.is_object() {
-                            return nodes.child_by_name(index, live_id!(value).as_field());
+                            return nodes.child_by_name(index, id!(value).as_field());
                         }
                         else {
                             return Some(index)
@@ -6872,11 +6874,11 @@ impl LiveHook for Size {
                 }
                 Some(nodes.skip_node(index))
             }
-            LiveValue::BareEnum(live_id!(Fill))=>{
+            LiveValue::BareEnum(id!(Fill))=>{
                 *self = Self::fill();
                 Some(index + 1)
             }
-            LiveValue::BareEnum(live_id!(Fit))=>{
+            LiveValue::BareEnum(id!(Fit))=>{
                 *self = Self::fit();
                 Some(index + 1)
             }

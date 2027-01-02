@@ -180,3 +180,90 @@
             assert_eq!(field(cx).text() == "hello", !cfg!(target_vendor = "apple"), "Control+Z undoes off Apple only");
         });
     }
+
+    /// The platform's IME edits its own copy of the focused field, so it hears of a change with the
+    /// event that made it, not with the next draw; it hears nothing twice, and nothing of other fields.
+    #[test]
+    fn a_focused_field_syncs_its_text_before_the_next_draw() {
+        crate::on_test_cx(|| {
+            let mut cx_pool = crate::checkout_test_cx();
+            let cx = &mut *cx_pool;
+            let root = cx.with_vm(|vm| {
+                let value = vm.eval(script! { use mod.prelude.widgets.* View{ flow: Down field := TextInput{} other := TextInput{} } });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            draw(cx, &pass, &mut list, &root);
+            let (field, other) = (root.text_input(cx, ids!(field)), root.text_input(cx, ids!(other)));
+            let prev = cx.key_focus();
+            cx.set_key_focus(field.area());
+            settle(cx, &root, prev);
+            let synced = |cx: &mut Cx| -> Vec<(String, usize)> {
+                cx.take_platform_ops().into_iter().filter_map(|op| match op {
+                    CxOsOp::SyncImeState { text, selection, .. } => Some((text, selection.end.0)),
+                    _ => None,
+                }).collect()
+            };
+            synced(cx);
+            let send = |cx: &mut Cx, event: Event| root.handle_event(cx, &event, &mut Scope::empty());
+            let key = |key_code| Event::KeyDown(KeyEvent { key_code, ..Default::default() });
+
+            send(cx, Event::TextInput(TextInputEvent { input: "h\u{e9}y".into(), ..Default::default() }));
+            assert_eq!(synced(cx), [("h\u{e9}y".to_string(), 3)], "typed text");
+            send(cx, key(KeyCode::ArrowLeft));
+            assert_eq!(synced(cx), [("h\u{e9}y".to_string(), 2)], "a moved caret");
+            send(cx, key(KeyCode::Backspace));
+            assert_eq!(synced(cx), [("hy".to_string(), 1)], "a deleted character");
+            field.set_text(cx, "");
+            assert_eq!(synced(cx), [(String::new(), 0)], "text the app sets");
+            field.set_text(cx, "");
+            send(cx, key(KeyCode::ArrowLeft));
+            other.set_text(cx, "elsewhere");
+            assert_eq!(synced(cx), [], "no change, or another field's");
+            draw(cx, &pass, &mut list, &root);
+            assert_eq!(synced(cx), [], "the draw has nothing left to send");
+        });
+    }
+
+    /// The platform IME holds the field's text and caret as soon as they change, before any draw;
+    /// a field without the keyboard sends nothing.
+    #[test]
+    fn the_ime_hears_a_change_before_the_next_draw() {
+        crate::on_test_cx(|| {
+            let mut cx_pool = crate::checkout_test_cx();
+            let cx: &mut Cx = &mut cx_pool;
+            let root = cx.with_vm(|vm| {
+                let value = vm.eval(script! {
+                    use mod.prelude.widgets.*
+                    View{width: Fill height: Fill flow: Down field := TextInput{} other := TextInput{}}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            draw(cx, &pass, &mut list, &root);
+            let field = root.widget(cx, ids!(field));
+            let prev = cx.key_focus();
+            cx.set_key_focus(field.area());
+            settle(cx, &root, prev);
+            draw(cx, &pass, &mut list, &root);
+            let held = |cx: &Cx| {
+                let state = cx.keyboard.ime_text_state();
+                (state.text.clone(), state.selection.start.0, state.selection.end.0)
+            };
+            let caret = |index| Cursor { index, prefer_next_row: false };
+
+            root.handle_event(cx, &Event::TextInput(TextInputEvent { input: "h\u{e9}y".into(), ..Default::default() }), &mut Scope::empty());
+            assert_eq!(held(cx), ("h\u{e9}y".into(), 3, 3), "typed");
+            field.borrow_mut::<TextInput>().unwrap().set_selection(cx, Selection { anchor: caret(0), cursor: caret(3) });
+            assert_eq!(held(cx), ("h\u{e9}y".into(), 0, 2), "selected");
+            field.set_text(cx, "");
+            assert_eq!(held(cx), (String::new(), 0, 0), "cleared by the app");
+            let revision = cx.keyboard.ime_text_state().revision;
+            root.widget(cx, ids!(other)).set_text(cx, "other");
+            assert_eq!(cx.keyboard.ime_text_state().revision, revision, "a field without the keyboard sends nothing");
+        });
+    }

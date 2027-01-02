@@ -21,6 +21,8 @@ harfrust = { version = "0.13.3", path = "../libs/harfrust" }
 ttf-parser = { version = "0.24.1", path = "../libs/ttf-parser", features = ["gvar-alloc"] }
 unicode-bidi = { version = "0.3", path = "../libs/unicode/unicode-bidi" }
 fxhash = { version = "0.2.1", path = "../libs/fxhash" }
+# the glyph client's per-glyph lists, nearly always of one
+smallvec = { version = "1.15", path = "../libs/smallvec" }
 unicode-script = { version = "0.5.8", path = "../libs/unicode/unicode-script" }
 unicode-segmentation = { version = "1.12.0", path = "../libs/unicode/unicode-segmentation" }
 makepad-zune-png = { version = "0.5.2", path = "../libs/zune/zune-png" }
@@ -32,7 +34,7 @@ makepad-image-decode = { version = "0.1.0", path = "../libs/image_decode" }
 default = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }
 
 [dev-dependencies]
 # The tests' GIFs.

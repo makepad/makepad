@@ -468,7 +468,7 @@ impl VirtualKeyboard {
             Event::TouchUpdate(e) => self.intercept_touches(cx, e),
             Event::MouseDown(e) if e.button.is_primary() && self.last_rect.contains(e.abs) => {
                 self.mouse_down_inside = true;
-                cx.fingers.mark_press_as_keeping_key_focus(live_id!(mouse).into());
+                cx.fingers.mark_press_as_keeping_key_focus(id!(mouse).into());
                 let now = Self::event_ms(e.time);
                 let out = self.pointer_down(cx, MOUSE_ID, e.abs, now);
                 self.after_input(cx, out, now);
@@ -487,7 +487,7 @@ impl VirtualKeyboard {
                 let now = Self::event_ms(e.time);
                 let out = self.pointer_up(MOUSE_ID, e.abs, now);
                 // Nothing else sees this release, so the mark ends with it.
-                cx.fingers.unmark_press_as_keeping_key_focus(live_id!(mouse).into());
+                cx.fingers.unmark_press_as_keeping_key_focus(id!(mouse).into());
                 self.after_input(cx, out, now);
                 InterceptResult::Consumed
             }

@@ -13,19 +13,22 @@
         pass: DrawPass,
         draw_list: DrawList2d,
         overlay: Overlay,
+        /// The part of the page the pass shows.
+        shows: Rect,
     }
 
     impl Target {
         fn new(cx: &mut Cx) -> Self {
             let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            Target { pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), overlay }
+            Target { pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), overlay, shows: Rect { pos: DVec2::default(), size: SIZE } }
         }
 
         fn draw(&mut self, cx: &mut Cx, root: &WidgetRef) {
-            self.pass.set_size(cx, SIZE);
+            self.pass.set_size(cx, self.shows.size);
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.set_pass_shift_scale(&self.pass, self.shows.pos, dvec2(1.0, 1.0));
             cx2d.begin_pass(&self.pass, None);
             self.draw_list.begin_always(&mut cx2d);
             self.overlay.begin(&mut cx2d);
@@ -387,6 +390,24 @@
     #[test]
     fn a_long_list_below_a_control_in_a_panel_aligned_to_the_bottom_opens_over_it() {
         a_long_list_near_the_bottom_edge(true, aligned_low_page);
+    }
+
+    /// A desktop draws each window in a pass that starts at the window: a long list stays in
+    /// the window it belongs to, not in as much room at the desktop's corner.
+    #[test]
+    fn a_long_list_in_a_hosted_window_stays_in_that_window() {
+        crate::on_test_cx(|| {
+            for position in [PopupMenuPosition::OnSelected, PopupMenuPosition::BelowInput] {
+                let mut cx = crate::checkout_test_cx();
+                let (root, pick, mut target) = low_page(&mut cx, 60);
+                target.shows = Rect { pos: dvec2(0.0, 250.0), size: dvec2(400.0, 350.0) };
+                pick.borrow_mut::<DropDown>().unwrap().popup_menu_position = position;
+                open(&mut cx, &root, &pick, &mut target);
+                let list = menu_rect(&mut cx, &pick);
+                assert!(list.size.y > 200.0 && inside(list, target.shows), "the list {list:?} left {:?}", target.shows);
+                assert!(inside(row(&mut cx, &pick, 0), list), "the first row is out of reach");
+            }
+        });
     }
 
     /// Opening brings the chosen row into view, however far down it is. In

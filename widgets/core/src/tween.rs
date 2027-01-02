@@ -94,9 +94,9 @@
 //!   `Option<Vec2d>`, neither parent-relative nor two scalar keys).
 //!
 //! ```text
-//! const PX: PropKey = prop(live_id!(px));
-//! const PY: PropKey = prop(live_id!(py));
-//! const ROT: PropKey = prop(live_id!(rot));
+//! const PX: PropKey = prop(id!(px));
+//! const PY: PropKey = prop(id!(py));
+//! const ROT: PropKey = prop(id!(rot));
 //! // Parse once (a building call), never per frame.
 //! let path = MotionPath::from_svg("M0,100 C100,0 200,200 300,100").unwrap();
 //! let id = self.motion.engine.add_path(path);
@@ -112,7 +112,7 @@
 //! use makepad_widgets::tween::*;
 //!
 //! const ME: TargetId = TargetId(0);
-//! const HOVER: PropKey = prop(live_id!(hover)); // a script `hover: instance(0.0)` of draw_bg
+//! const HOVER: PropKey = prop(id!(hover)); // a script `hover: instance(0.0)` of draw_bg
 //!
 //! #[derive(Script, ScriptHook, Widget)]
 //! pub struct HoverCard {
@@ -157,9 +157,9 @@
 //! # Example: a timeline with labels, drained through `swap_events`
 //!
 //! ```text
-//! const INTRO: Tag = tag(live_id!(intro));
-//! const OUTRO: Tag = tag(live_id!(outro));
-//! const OPACITY: PropKey = prop(live_id!(opacity));
+//! const INTRO: Tag = tag(id!(intro));
+//! const OUTRO: Tag = tag(id!(outro));
+//! const OPACITY: PropKey = prop(id!(opacity));
 //! const ROWS: Targets<'static> = Targets::Range { first: 1, count: 5 };
 //!
 //! // #[rust] events: Vec<TweenEvent>, #[rust] show: TweenId
@@ -217,7 +217,7 @@ use crate::{
     widget_async::{CxSplashVmExt, SplashVmId, MAIN_SPLASH_VM_ID},
 };
 
-/// A property key from a Makepad id: `const HOVER: PropKey = prop(live_id!(hover));`.
+/// A property key from a Makepad id: `const HOVER: PropKey = prop(id!(hover));`.
 /// With no [`TweenHost::bind_path`] the id is also where the value lands
 /// (`draw_bg.hover` for [`TweenHost::push_instances`], `hover` for
 /// [`TweenHost::apply_to`]). GSAP: a vars key such as `x` or `opacity`.
@@ -226,14 +226,14 @@ pub const fn prop(id: LiveId) -> PropKey {
 }
 
 /// A tag from a Makepad id: a timeline label, a callback identity or a GSAP
-/// `id`. `const INTRO: Tag = tag(live_id!(intro));` (the same hash [`pos`]
+/// `id`. `const INTRO: Tag = tag(id!(intro));` (the same hash [`pos`]
 /// gives the label name `"intro"`).
 pub const fn tag(id: LiveId) -> Tag {
     Tag(id.0)
 }
 
-/// A property key for a nested path (`prop_path(&[live_id!(draw_bg),
-/// live_id!(color)])`): [`PropKey::path`] over the raw ids, so a one-id path
+/// A property key for a nested path (`prop_path(&[id!(draw_bg),
+/// id!(color)])`): [`PropKey::path`] over the raw ids, so a one-id path
 /// is [`prop`] of that id. Bind it with [`TweenHost::bind_path`] to say where
 /// it lands. GSAP: a nested vars key.
 pub const fn prop_path(ids: &[LiveId]) -> PropKey {
@@ -251,7 +251,7 @@ pub const fn prop_path(ids: &[LiveId]) -> PropKey {
 
 /// A GSAP position parameter from its string form: `"1.5"`, `"+=0.2"`,
 /// `"-=10%"`, `"<"`, `">-0.1"`, `"intro"`, `"intro+=0.3"`. Label names hash
-/// like [`tag`] (`pos("intro")` finds `tag(live_id!(intro))`). A malformed
+/// like [`tag`] (`pos("intro")` finds `tag(id!(intro))`). A malformed
 /// string panics in debug builds and means "at the end" (`Position::END`)
 /// in release builds. Parse once, not per frame.
 pub fn pos(s: &str) -> Position {
@@ -473,7 +473,7 @@ const NO_SLOT: u32 = u32::MAX;
 /// that pushes values without an engine.
 ///
 /// ```text
-/// let hover = cache.leaf(cx, &[live_id!(draw_bg), live_id!(hover)], ValueKind::F64);
+/// let hover = cache.leaf(cx, &[id!(draw_bg), id!(hover)], ValueKind::F64);
 /// cache.set(cx, hover, 0.5.into());
 /// cache.apply(cx, &mut self.draw_bg_owner);
 /// ```
@@ -832,7 +832,7 @@ impl TweenHost {
     }
 
     /// The names behind the owner's tags (labels, animation ids), for the
-    /// inspector: a tag built with the const `live_id!` carries only its
+    /// inspector: a tag built with the const `id!` carries only its
     /// hash. Registered when the inspector first opens on this host.
     pub fn inspect_tags(mut self, names: &'static [&'static str]) -> Self {
         self.inspect_tags = names;

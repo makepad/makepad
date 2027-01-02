@@ -463,11 +463,11 @@ const RELIEF_DPI: f64 = 0.5;
 const RELIEF_DOWNS: usize = 5;
 /// The consumer's texture slots, by name.
 const RELIEF_LEVELS: [LiveId; 5] = [
-    live_id!(relief_l1),
-    live_id!(relief_l2),
-    live_id!(relief_l3),
-    live_id!(relief_l4),
-    live_id!(relief_l5),
+    id!(relief_l1),
+    id!(relief_l2),
+    id!(relief_l3),
+    id!(relief_l4),
+    id!(relief_l5),
 ];
 
 /// One surface as the relief buffer sees it: the shape inside its area.
@@ -777,8 +777,8 @@ pub fn bind_relief(cx: &mut Cx2d, vars: &mut DrawVars) {
         }
     }
     let size = cx.current_pass_size();
-    vars.set_uniform(cx, live_id!(relief_on), &[on]);
-    vars.set_uniform(cx, live_id!(relief_size), &[size.x as f32, size.y as f32]);
+    vars.set_uniform(cx, id!(relief_on), &[on]);
+    vars.set_uniform(cx, id!(relief_size), &[size.x as f32, size.y as f32]);
 }
 
 /// Swing a window's key light: `Some((dir, amount))` turns every surface's
@@ -1466,15 +1466,15 @@ impl ReliefView {
         let depth = self.current_depth();
         let convex = self.convex.unwrap_or(self.depth);
         let vars = &mut self.view.draw_bg.draw_vars;
-        vars.set_dyn_instance(cx, live_id!(depth), &[depth as f32]);
-        vars.set_dyn_instance(cx, live_id!(convex), &[convex as f32]);
-        vars.set_dyn_instance(cx, live_id!(lit), &[self.lit as f32]);
-        vars.set_dyn_instance(cx, live_id!(inset), &[self.inset as f32]);
-        vars.set_dyn_instance(cx, live_id!(radius), &[self.radius as f32]);
-        vars.set_dyn_instance(cx, live_id!(disc), &[if self.disc { 1.0 } else { 0.0 }]);
-        vars.set_dyn_instance(cx, live_id!(height), &[height as f32]);
-        vars.set_dyn_instance(cx, live_id!(held), &[self.held as f32]);
-        vars.set_dyn_instance(cx, live_id!(travel), &[self.travel as f32]);
+        vars.set_dyn_instance(cx, id!(depth), &[depth as f32]);
+        vars.set_dyn_instance(cx, id!(convex), &[convex as f32]);
+        vars.set_dyn_instance(cx, id!(lit), &[self.lit as f32]);
+        vars.set_dyn_instance(cx, id!(inset), &[self.inset as f32]);
+        vars.set_dyn_instance(cx, id!(radius), &[self.radius as f32]);
+        vars.set_dyn_instance(cx, id!(disc), &[if self.disc { 1.0 } else { 0.0 }]);
+        vars.set_dyn_instance(cx, id!(height), &[height as f32]);
+        vars.set_dyn_instance(cx, id!(held), &[self.held as f32]);
+        vars.set_dyn_instance(cx, id!(travel), &[self.travel as f32]);
     }
 
     fn own_proxy(&self, cx: &mut Cx) -> Option<ReliefProxy> {
@@ -1482,7 +1482,7 @@ impl ReliefView {
         let mut rgb = [self.emissive.x, self.emissive.y, self.emissive.z];
         if self.emissive_from_glow {
             let mut glow = [0.0f32; 4];
-            self.view.draw_bg.draw_vars.get_uniform(cx, live_id!(glow_ink), &mut glow);
+            self.view.draw_bg.draw_vars.get_uniform(cx, id!(glow_ink), &mut glow);
             if glow[0] + glow[1] + glow[2] > 0.0 {
                 rgb = [glow[0], glow[1], glow[2]];
             }
@@ -1504,7 +1504,7 @@ impl ReliefView {
         }
         let vars = &mut self.view.draw_bg.draw_vars;
         let mut now = [0.0f32; 4];
-        vars.get_uniform(cx, live_id!(light), &mut now);
+        vars.get_uniform(cx, id!(light), &mut now);
         if self.light_set != Some(now) {
             self.light_base = Some(now);
         }
@@ -1513,7 +1513,7 @@ impl ReliefView {
             Some(swing) => swung_light(base, swing),
             None => base,
         };
-        vars.set_uniform(cx, live_id!(light), &target);
+        vars.set_uniform(cx, id!(light), &target);
         self.light_set = swing.map(|_| target);
     }
 

@@ -612,9 +612,9 @@ impl Widget for Media {
         // reliably nothing, and the slot standing in its place may well be
         // smaller than the box.
         let (name, slot, fitted) = match status {
-            MediaStatus::Ready => (live_id!(picture), self.picture.clone(), true),
-            MediaStatus::Loading => (live_id!(placeholder), self.placeholder.clone(), false),
-            MediaStatus::Missing => (live_id!(missing), self.missing.clone(), false),
+            MediaStatus::Ready => (id!(picture), self.picture.clone(), true),
+            MediaStatus::Loading => (id!(placeholder), self.placeholder.clone(), false),
+            MediaStatus::Missing => (id!(missing), self.missing.clone(), false),
         };
         if !slot.is_empty() {
             // Inserted by name so a host can reach `ids!(media.picture)`;
@@ -724,8 +724,8 @@ impl Widget for MediaFigure {
         };
         cx.begin_turtle(walk, layout);
         for (name, slot) in [
-            (live_id!(media), self.media.clone()),
-            (live_id!(caption), self.caption.clone()),
+            (id!(media), self.media.clone()),
+            (id!(caption), self.caption.clone()),
         ] {
             if slot.is_empty() {
                 continue;

@@ -602,13 +602,6 @@ impl RadioButtonRef {
         }
     }
 
-    pub fn set_text(&self, text: &str) {
-        if let Some(mut inner) = self.borrow_mut() {
-            let s = inner.text.as_mut_empty();
-            s.push_str(text);
-        }
-    }
-
     pub fn active(&self, cx: &Cx) -> bool {
         if let Some(inner) = self.borrow() {
             inner.active(cx)

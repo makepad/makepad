@@ -1,6 +1,5 @@
 use crate::widget_tree::CxWidgetExt;
 use crate::{makepad_derive_widget::*, makepad_draw::*, scan::ScanSpawned, scroll_bars::ScrollBars, widget::*};
-use std::collections::HashMap;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -85,7 +84,7 @@ pub struct FlatList {
 
     // Templates stored as rooted ScriptObjectRef - populated in on_after_apply
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
     #[rust]
     pub items: ComponentMap<LiveId, WidgetItem>,
 }
@@ -164,13 +163,11 @@ impl FlatList {
     }
 
     pub fn item(&mut self, cx: &mut Cx, id: LiveId, template: LiveId) -> Option<WidgetRef> {
-        use std::collections::hash_map::Entry;
-
         if let Some(template_ref) = self.templates.get(&template) {
             let template_value: ScriptValue = template_ref.as_object().into();
             match self.items.entry(id) {
-                Entry::Occupied(occ) => Some(occ.get().widget.clone()),
-                Entry::Vacant(vac) => {
+                ComponentEntry::Occupied(occ) => Some(occ.get().widget.clone()),
+                ComponentEntry::Vacant(vac) => {
                     let widget_ref =
                         cx.with_vm(|vm| WidgetRef::script_from_value(vm, template_value));
                     // A tree node under the list, so the design tweaker can
@@ -323,10 +320,7 @@ impl Widget for FlatList {
 
     /// Spawns the items it can show: its `scan:` list, else every template.
     fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
-        let mut templates: Vec<(LiveId, ScriptObject)> = self.templates.iter().map(|(id, t)| (*id, t.as_object())).collect();
-        templates.sort_by_key(|(id, _)| id.0);
-        let source = self.source.as_object();
-        self.scan_spawned.spawn(cx, scan, scope, source, &templates);
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {

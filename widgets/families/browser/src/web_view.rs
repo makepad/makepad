@@ -2,6 +2,7 @@
 
 use crate::{image::DrawImage, makepad_derive_widget::*, makepad_draw::*, textured::TexturedWebView, widget::*};
 use crate::makepad_platform::native_layer::NativeLayerOperation;
+use crate::makepad_platform::web_reach::{WebLoad, WebReach};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -93,6 +94,8 @@ pub enum WebViewAction {
     FocusOut,
     Cursor(u32),
     Crashed(String),
+    /// The page was to go to this address, which is outside its [`WebReach`]; it stays where it is.
+    Refused(String),
     Closed,
 }
 
@@ -161,6 +164,8 @@ pub struct WebView {
     #[rust]
     pending: Vec<NativeLayerOperation>,
     #[rust]
+    reach: WebReach,
+    #[rust]
     state: WebViewState,
 }
 
@@ -170,7 +175,7 @@ impl WebView {
         if let Some(layer) = self.layer.take() {
             cx.native_layer(layer.id()).close();
         }
-        self.textured.open(cx, self.url.as_ref());
+        self.textured.open(cx, self.url.as_ref(), &self.reach);
         if !self.textured.is_open() {
             self.content_event(cx, NativeLayerEventKind::Realized(NativeLayerMode::Unsupported));
         }
@@ -183,7 +188,8 @@ impl WebView {
 
     fn sync_layer(&mut self, cx: &mut Cx) {
         if self.closed { return; }
-        if !self.fallback && (self.prefer_textured || self.layer.as_ref().is_some_and(|layer| matches!(layer.mode(cx), NativeLayerMode::Unsupported))) {
+        // Only the engine host keeps a page within its reach.
+        if !self.fallback && (self.prefer_textured || self.reach != WebReach::Any || self.layer.as_ref().is_some_and(|layer| matches!(layer.mode(cx), NativeLayerMode::Unsupported))) {
             self.use_textured(cx);
         }
         if !self.fallback && self.layer.is_none() {
@@ -239,7 +245,8 @@ impl WebView {
             NativeLayerEventKind::Crashed(error) => self.state.error = Some(error.clone()),
             NativeLayerEventKind::Closed => {
                 self.closed = true;
-                self.state.loading = false;
+                // Nothing of this page is true of the next one, except why it went.
+                self.state = WebViewState { error: self.state.error.take(), ..WebViewState::default() };
             }
             NativeLayerEventKind::FocusIn => {
                 self.focused = true;
@@ -274,7 +281,19 @@ impl WebView {
         cx.widget_action(self.uid, action);
     }
 
+    /// The reach of a page is fixed when it opens: another one needs another page.
+    fn set_reach(&mut self, cx: &mut Cx, reach: WebReach) {
+        if self.reach != reach {
+            if self.layer.is_some() || self.textured.is_open() { self.close(cx); }
+            self.reach = reach;
+        }
+    }
+
     fn set_url_internal(&mut self, cx: &mut Cx, url: &str) {
+        if !self.reach.allows(url, WebLoad::Page) {
+            cx.widget_action(self.uid, WebViewAction::Refused(url.to_owned()));
+            return;
+        }
         if self.closed {
             self.closed = false;
             self.fallback = false;
@@ -359,6 +378,7 @@ impl Widget for WebView {
         }
         if self.textured.handle_event(cx, event) {
             for kind in self.textured.events(&self.state) { self.content_event(cx, kind); }
+            for url in self.textured.take_refused() { cx.widget_action(self.uid, WebViewAction::Refused(url)); }
             self.redraw(cx);
         }
         if matches!(event, Event::WindowGeomChange(_)) { self.redraw(cx); }
@@ -456,6 +476,14 @@ impl WebViewRef {
     pub fn set_url(&self, cx: &mut Cx, url: &str) {
         if let Some(mut inner) = self.borrow_mut() { inner.set_url_internal(cx, url); }
     }
+    /// [`Self::set_url`] for a page that stays within `reach`: none of its documents, redirects, new
+    /// windows and requests goes elsewhere. Later addresses are held to the same reach.
+    pub fn set_url_within(&self, cx: &mut Cx, url: &str, reach: WebReach) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_reach(cx, reach);
+            inner.set_url_internal(cx, url);
+        }
+    }
     pub fn set_visible(&self, cx: &mut Cx, visible: bool) {
         if let Some(mut inner) = self.borrow_mut() { inner.set_visible_internal(cx, visible); }
     }
@@ -486,6 +514,36 @@ impl WebViewRef {
 mod g1_guard_tests {
     use super::*;
     use crate::{widget_async::with_isolate, CxSplashVmExt, HostGrants, WindowFamilies};
+
+    #[test]
+    fn a_closed_view_says_nothing_of_its_last_page_and_a_bound_one_goes_nowhere_else() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[crate::browser_mod]));
+        let root = cx.with_vm(|vm| {
+            let v = crate::script_eval!(vm, {use mod.widgets.* View{web := WebView{}}});
+            WidgetRef::script_from_value(vm, v)
+        });
+        let web = root.child(id!(web)).as_web_view();
+        web.set_url_within(&mut cx, "https://example.com/", WebReach::Public);
+        {
+            let mut inner = web.borrow_mut().unwrap();
+            inner.content_event(&mut cx, NativeLayerEventKind::Realized(NativeLayerMode::Composited));
+            inner.content_event(&mut cx, NativeLayerEventKind::Url("https://example.com/second".into()));
+            inner.content_event(&mut cx, NativeLayerEventKind::Title("Second".into()));
+        }
+        let state = web.state();
+        assert_eq!((state.url.as_str(), state.mode), ("https://example.com/second", WebViewMode::Composited));
+        let refused = |cx: &mut Cx, url: &str| {
+            let actions = cx.capture_actions(|cx| web.set_url(cx, url));
+            let refused = actions.filter_widget_actions(web.widget_uid()).any(|action| matches!(action.cast(), WebViewAction::Refused(at) if at == url));
+            refused
+        };
+        assert!(refused(&mut cx, "http://127.0.0.1:8124/") && !refused(&mut cx, "https://example.org/"));
+        assert_eq!(web.borrow().unwrap().url.as_ref(), "https://example.org/");
+        web.close(&mut cx);
+        let state = web.state();
+        assert_eq!((state.url.as_str(), state.title.as_str(), state.mode), ("", "", WebViewMode::Pending));
+    }
 
     #[test]
     fn web_view_and_native_app_view_blocked_in_default_isolate_and_allowed_when_granted() {
@@ -544,7 +602,7 @@ mod g1_guard_tests {
             let vm_id = if allowed { cx.alloc_splash_vm_with_grants(HostGrants::NATIVE_LAYERS, None) } else { cx.alloc_splash_vm() };
             with_isolate(&mut cx, vm_id, |cx| {
                 let root = cx.with_vm(|vm| {
-                    let v = crate::script_eval!(vm, {use mod.widgets.* View{
+                    let v = crate::script_eval!(vm, {use mod.prelude.widgets.* View{
                         flow: Down
                         web := WebView{width: 80 height: 30 url: "https://example.invalid/"}
                         app := NativeAppView{width: 80 height: 30 app: "wl.foot"}
@@ -553,7 +611,7 @@ mod g1_guard_tests {
                 });
                 if !allowed {
                     let mut textured = TexturedWebView::default();
-                    textured.open(cx, URL);
+                    textured.open(cx, URL, &WebReach::Any);
                     assert!(!textured.is_open(), "direct textured open was denied");
                     assert!(!textured.was_attempted(), "ungranted textured open must stop before accessing the browser host");
                 }

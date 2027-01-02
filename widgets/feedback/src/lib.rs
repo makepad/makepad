@@ -341,7 +341,7 @@ impl FeedbackPanel {
         for item in &self.items {
             let row = self.view.view(cx, &[item.row]);
             row.set_visible(cx, true);
-            self.view.label(cx, &[item.row, live_id!(value)]).set_text(cx, &item.value);
+            self.view.label(cx, &[item.row, id!(value)]).set_text(cx, &item.value);
         }
         if !self.items.iter().any(|item| item.key == "from") {
             self.view.view(cx, ids!(row_from)).set_visible(cx, false);
@@ -741,7 +741,7 @@ impl Widget for FeedbackPanel {
             .iter()
             .filter(|item| item.kept)
             .map(|item| item.row)
-            .filter(|row| self.view.button(cx, &[*row, live_id!(remove)]).clicked(actions))
+            .filter(|row| self.view.button(cx, &[*row, id!(remove)]).clicked(actions))
             .collect();
         if !removed.is_empty() {
             for item in &mut self.items {
@@ -791,15 +791,15 @@ fn collect_info(cx: &Cx, app_name: &str, app_version: &str) -> Vec<InfoItem> {
         .map(|email| email.trim().to_string())
         .filter(|email| plausible_email(email))
     {
-        push(live_id!(row_from), "from", "From", email);
+        push(id!(row_from), "from", "From", email);
     }
     let mut app = app_name.to_string();
     if !app_version.is_empty() {
         app.push(' ');
         app.push_str(app_version);
     }
-    push(live_id!(row_app), "app", "App", format!("{app} · {}", build_description()));
-    push(live_id!(row_os), "os", "OS", system_info::os_name_and_version());
+    push(id!(row_app), "app", "App", format!("{app} · {}", build_description()));
+    push(id!(row_os), "os", "OS", system_info::os_name_and_version());
     let backend = match cx.gpu_backend() {
         GpuBackend::Metal => "Metal",
         GpuBackend::Direct3d11 => "Direct3D 11",
@@ -809,13 +809,13 @@ fn collect_info(cx: &Cx, app_name: &str, app_version: &str) -> Vec<InfoItem> {
         _ => "other",
     };
     let adapter = system_info::gpu_adapter_name().unwrap_or_else(|| "unknown adapter".to_string());
-    push(live_id!(row_gpu), "gpu", "GPU", format!("{adapter} · {backend}"));
+    push(id!(row_gpu), "gpu", "GPU", format!("{adapter} · {backend}"));
     #[cfg(not(target_os = "linux"))]
-    push(live_id!(row_audio), "audio", "Audio", cx.audio_stack());
+    push(id!(row_audio), "audio", "Audio", cx.audio_stack());
     let ram = system_info::physical_memory_bytes()
         .map(|bytes| format!("{} GB", (bytes as f64 / (1u64 << 30) as f64).round() as u64))
         .unwrap_or_else(|| "unknown".to_string());
-    push(live_id!(row_ram), "ram", "RAM", ram);
+    push(id!(row_ram), "ram", "RAM", ram);
     items
 }
 

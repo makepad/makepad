@@ -5,6 +5,7 @@
 /// then produces a flat list of positioned items (glyphs, horizontal/vertical rules, rects).
 use crate::parser::{self, AccentKind, Delimiter, MathNode, MatrixKind, SpaceWidth, StyleSwitch, Symbol};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use ttf_parser::{Face, GlyphId};
 
 /// Display style vs inline (text) style, following TeX conventions
@@ -135,7 +136,7 @@ impl LayoutItem {
 /// sequence (`role` empty, `index` set) or the named slot of a node
 /// (`num`, `den`, `sup`, `sub`, `over`, `under`, `radicand`, `index`, `base`,
 /// `body`, and `row`/`col` with their number for matrix cells).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PartSeg {
     pub role: &'static str,
     pub index: Option<u16>,
@@ -145,6 +146,11 @@ pub struct PartSeg {
 /// and the names (`\id{name}{...}`) of the groups around it. Items of the
 /// same part move together; a node's own marks (a fraction bar, a radical
 /// sign, a growing delimiter) belong to the node's part.
+///
+/// A node that only groups others (`\id`, a braced group, a bare matrix) and a
+/// slot holding several nodes (a numerator `a+b`, the whole formula) are parts
+/// too: no item names them, but [`LayoutOutput::part_bounds`] covers what is
+/// inside and [`LayoutOutput::part_ancestors`] walks through them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartInfo {
     pub path: Vec<PartSeg>,
@@ -179,13 +185,116 @@ impl PartInfo {
 #[derive(Debug, Clone)]
 pub struct LayoutOutput {
     pub items: Vec<LayoutItem>,
-    /// What each item's `part` index names.
+    /// What each item's `part` index names, then the parts that only enclose
+    /// other parts.
     pub parts: Vec<PartInfo>,
     pub width: f32,
     pub height: f32,  // total height (ascent + descent)
     pub ascent: f32,  // distance from baseline to top
     pub descent: f32, // distance from baseline to bottom (positive = below)
+    /// One per part.
+    geometry: Vec<PartGeometry>,
+    /// How far outside a part [`LayoutOutput::hit_test_part`] still finds it.
+    hit_slack: f64,
 }
+
+/// Where a part sits: its box, and the part around it.
+#[derive(Debug, Clone, Copy)]
+struct PartGeometry {
+    bounds: Option<Bounds>,
+    parent: Option<u32>,
+}
+
+/// A box by its edges, so a part's box holds those of its descendants exactly.
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Bounds {
+    fn union(self, o: Bounds) -> Bounds {
+        Bounds {
+            left: self.left.min(o.left),
+            top: self.top.min(o.top),
+            right: self.right.max(o.right),
+            bottom: self.bottom.max(o.bottom),
+        }
+    }
+
+    fn area(&self) -> f64 {
+        (self.right - self.left) as f64 * (self.bottom - self.top) as f64
+    }
+
+    /// The distance from the box to a point; 0 inside it and on its edge.
+    fn distance(&self, x: f64, y: f64) -> f64 {
+        let dx = (self.left as f64 - x).max(x - self.right as f64).max(0.0);
+        let dy = (self.top as f64 - y).max(y - self.bottom as f64).max(0.0);
+        dx.hypot(dy)
+    }
+}
+
+/// Queries over the parts, in the items' coordinates: x from the formula's
+/// left edge, y down from its baseline (the top edge is at `-ascent`).
+impl LayoutOutput {
+    /// The box around everything in a part, its descendants included: glyphs
+    /// by their advance and ink, rules and rects as they are. `None` for an
+    /// index out of range.
+    pub fn part_bounds(&self, part_id: u32) -> Option<LayoutRect> {
+        let b = self.geometry.get(part_id as usize)?.bounds?;
+        Some(LayoutRect {
+            x: b.left,
+            y: b.top,
+            width: b.right - b.left,
+            height: b.bottom - b.top,
+            part: part_id,
+        })
+    }
+
+    /// The innermost part at a point: the smallest whose bounds contain it (a
+    /// part lies within its ancestors), the deeper of two with the same bounds.
+    /// So a glyph's box gives the glyph's part, and a fraction's bar or the room
+    /// beside its numerator gives the fraction. A point outside every part takes
+    /// the nearest one within a fifth of the em, so thin marks and the formula's
+    /// edge are easy to press; farther out there is none.
+    pub fn hit_test_part(&self, x: f64, y: f64) -> Option<usize> {
+        self.geometry
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                let bounds = g.bounds?;
+                let distance = bounds.distance(x, y);
+                (distance <= self.hit_slack).then(|| (i, distance, bounds.area()))
+            })
+            .min_by(|a, b| {
+                let depth = |i: usize| self.part_ancestors(i).len();
+                a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)).then_with(|| depth(b.0).cmp(&depth(a.0)))
+            })
+            .map(|(i, ..)| i)
+    }
+
+    /// The parts around a part, innermost first and without the part itself:
+    /// from the `x` of `\frac{x^2-a^2}{x-a}`, `x^2`, then the numerator, then
+    /// the fraction. Scripts and their base are one part when they are grouped
+    /// ([`MathNode::sup`], or anything parsed).
+    pub fn part_ancestors(&self, part_idx: usize) -> Vec<usize> {
+        let parent = |i: usize| self.geometry.get(i)?.parent.map(|p| p as usize);
+        std::iter::successors(parent(part_idx), |&i| parent(i)).collect()
+    }
+
+    /// The part of the group named `name` (`\id{name}{...}`); of several, the
+    /// first in reading order, an inner one before the one around it.
+    pub fn part_named(&self, name: &str) -> Option<usize> {
+        self.parts.iter().position(|p| {
+            p.path.last().is_some_and(|seg| seg.role == ID_ROLE) && p.ids.last().is_some_and(|id| id == name)
+        })
+    }
+}
+
+/// The slot of an `\id` group's content; it stands for the group.
+const ID_ROLE: &str = "id";
 
 /// Font metrics extracted from the OpenType MATH table and other font tables
 struct FontMetrics<'a> {
@@ -245,6 +354,32 @@ impl<'a> FontMetrics<'a> {
         } else {
             (self.glyph_ascent(style), self.glyph_descent(style))
         }
+    }
+
+    /// The box of a placed item: a glyph's advance and ink across, its ink
+    /// up and down.
+    fn item_bounds(&self, item: &LayoutItem) -> Bounds {
+        let (x, y, width, height) = match item {
+            LayoutItem::Glyph(g) => {
+                let k = g.size / self.upem;
+                let glyph = GlyphId(g.glyph_id);
+                let advance = self.face.glyph_hor_advance(glyph).unwrap_or(0) as f32;
+                // A glyph without an outline (a space) is its advance, on the baseline.
+                let (x0, y0, x1, y1) = self
+                    .face
+                    .glyph_bounding_box(glyph)
+                    .map_or((0.0, 0.0, 0.0, 0.0), |b| (b.x_min as f32, b.y_min as f32, b.x_max as f32, b.y_max as f32));
+                return Bounds {
+                    left: g.x + x0.min(0.0) * k,
+                    top: g.y - y1 * k,
+                    right: g.x + x1.max(advance) * k,
+                    bottom: g.y - y0 * k,
+                };
+            }
+            LayoutItem::Rule(r) => (r.x, r.y, r.width, r.height),
+            LayoutItem::Rect(r) => (r.x, r.y, r.width, r.height),
+        };
+        Bounds { left: x, top: y, right: x + width, bottom: y + height }
     }
 
     // --- MATH table constants ---
@@ -776,6 +911,8 @@ struct LayoutEngine<'a> {
     /// The `\id` names around the node being laid out.
     ids: RefCell<Vec<String>>,
     parts: RefCell<Vec<PartInfo>>,
+    /// The parts no item names, which enclose others.
+    groups: RefCell<Vec<PartInfo>>,
 }
 
 impl<'a> LayoutEngine<'a> {
@@ -785,6 +922,7 @@ impl<'a> LayoutEngine<'a> {
             path: RefCell::new(Vec::new()),
             ids: RefCell::new(Vec::new()),
             parts: RefCell::new(Vec::new()),
+            groups: RefCell::new(Vec::new()),
         }
     }
 
@@ -802,22 +940,23 @@ impl<'a> LayoutEngine<'a> {
     ) -> LayoutBox {
         self.path.borrow_mut().push(PartSeg { role, index });
         let b = self.layout_sequence(nodes, style);
+        if nodes.len() > 1 || role == ID_ROLE {
+            self.group(&b);
+        }
         self.path.borrow_mut().pop();
         b
     }
 
     /// Gives every item of `b` that no deeper node claimed to the node at the
     /// current path: a node's own marks (bar, radical sign, delimiters, accent).
-    fn claim(&self, b: &mut LayoutBox) {
+    /// Whether there were any.
+    fn claim(&self, b: &mut LayoutBox) -> bool {
         if !b.items.iter().any(|i| i.part() == NO_PART) {
-            return;
+            return false;
         }
         let id = {
             let mut parts = self.parts.borrow_mut();
-            parts.push(PartInfo {
-                path: self.path.borrow().clone(),
-                ids: self.ids.borrow().clone(),
-            });
+            parts.push(self.part_here());
             (parts.len() - 1) as u32
         };
         for item in &mut b.items {
@@ -825,6 +964,53 @@ impl<'a> LayoutEngine<'a> {
             if *part == NO_PART {
                 *part = id;
             }
+        }
+        true
+    }
+
+    fn part_here(&self) -> PartInfo {
+        PartInfo { path: self.path.borrow().clone(), ids: self.ids.borrow().clone() }
+    }
+
+    /// Makes the current path a part that encloses the parts in `b`.
+    fn group(&self, b: &LayoutBox) {
+        if !b.items.is_empty() {
+            self.groups.borrow_mut().push(self.part_here());
+        }
+    }
+
+    /// The finished output: the parts with the groups after them, each part's
+    /// parent (the nearest part on its path) and the box of all it holds.
+    fn finish(self, result: LayoutBox) -> LayoutOutput {
+        let mut parts = self.parts.into_inner();
+        parts.extend(self.groups.into_inner());
+        let index: HashMap<&[PartSeg], u32> =
+            parts.iter().enumerate().map(|(i, p)| (p.path.as_slice(), i as u32)).collect();
+        let mut geometry: Vec<PartGeometry> = parts
+            .iter()
+            .map(|p| PartGeometry {
+                bounds: None,
+                parent: (0..p.path.len()).rev().find_map(|n| index.get(&p.path[..n]).copied()),
+            })
+            .collect();
+        for item in &result.items {
+            let bounds = self.metrics.item_bounds(item);
+            let mut at = Some(item.part());
+            while let Some(part) = at {
+                let g = &mut geometry[part as usize];
+                g.bounds = Some(g.bounds.map_or(bounds, |b| b.union(bounds)));
+                at = g.parent;
+            }
+        }
+        LayoutOutput {
+            items: result.items,
+            parts,
+            width: result.width,
+            height: result.ascent + result.descent,
+            ascent: result.ascent,
+            descent: result.descent,
+            geometry,
+            hit_slack: self.metrics.font_size as f64 * 0.2,
         }
     }
 
@@ -843,8 +1029,12 @@ impl<'a> LayoutEngine<'a> {
 
         let mut prev: Option<MathClass> = None;
         for (i, node) in nodes.iter().enumerate() {
-            let class = effective_class(node_class(node), prev, nodes.get(i + 1).map(node_class));
-            prev = Some(class);
+            // A space is no atom: the minus of `x,\, -1` still follows a comma.
+            let next = nodes[i + 1..].iter().find(|n| !matches!(n, MathNode::Space(_)));
+            let class = effective_class(node_class(node), prev, next.map(node_class));
+            if !matches!(node, MathNode::Space(_)) {
+                prev = Some(class);
+            }
             if let MathNode::Style(switch) = node {
                 style = match switch {
                     StyleSwitch::Display => MathStyle::Display,
@@ -897,7 +1087,9 @@ impl<'a> LayoutEngine<'a> {
                         MathNode::Symbol(sym) => self.layout_symbol(*sym, style, class),
                         _ => self.layout_node(node, style),
                     };
-                    self.claim(&mut box_node);
+                    if !self.claim(&mut box_node) && encloses_parts(node) {
+                        self.group(&box_node);
+                    }
                     let base_kind = base_kind_for_node(node, style);
                     chunks.push((box_node, base_kind, is_single_glyph(node)));
                 }
@@ -955,7 +1147,7 @@ impl<'a> LayoutEngine<'a> {
             }
             MathNode::Id(name, content) => {
                 self.ids.borrow_mut().push(name.clone());
-                let b = self.sub("id", content, style);
+                let b = self.sub(ID_ROLE, content, style);
                 self.ids.borrow_mut().pop();
                 b
             }
@@ -1243,7 +1435,7 @@ impl<'a> LayoutEngine<'a> {
     }
 
     fn layout_upright_char(&self, c: char, style: MathStyle) -> LayoutBox {
-        self.layout_char_impl(c, style, false, char_math_class(c))
+        self.layout_char_impl(c, style, false, MathClass::Ordinary)
     }
 
     fn layout_char_impl(&self, c: char, style: MathStyle, use_math_italic: bool, class: MathClass) -> LayoutBox {
@@ -2082,6 +2274,16 @@ fn base_kind_for_node(node: &MathNode, style: MathStyle) -> BaseKind {
     BaseKind::Normal
 }
 
+/// Whether a node without marks of its own is a part around its content's.
+/// The content's own part stands for a wrapper that adds nothing to it.
+fn encloses_parts(node: &MathNode) -> bool {
+    match node {
+        MathNode::Id(..) | MathNode::MathVariant(..) | MathNode::Color(..) => false,
+        MathNode::Group(content) | MathNode::Limits(_, content) => content.len() > 1,
+        _ => true,
+    }
+}
+
 /// Whether a script's base is one glyph (its ascender does not lift the script).
 fn is_single_glyph(node: &MathNode) -> bool {
     match node {
@@ -2311,19 +2513,12 @@ pub fn layout(
 ) -> Option<LayoutOutput> {
     let face = Face::parse(font_data, 0).ok()?;
     let engine = LayoutEngine::new(&face, font_size);
-    let result = engine.layout_sequence(nodes, style);
-    let mut result = result;
+    let mut result = engine.layout_sequence(nodes, style);
     // Whatever no node claimed (nothing, for a parsed formula) is the formula's own.
-    engine.claim(&mut result);
-
-    Some(LayoutOutput {
-        items: result.items,
-        parts: engine.parts.into_inner(),
-        width: result.width,
-        height: result.ascent + result.descent,
-        ascent: result.ascent,
-        descent: result.descent,
-    })
+    if !engine.claim(&mut result) && nodes.len() > 1 {
+        engine.group(&result);
+    }
+    Some(engine.finish(result))
 }
 
 #[cfg(test)]
@@ -2369,6 +2564,13 @@ mod tests {
             with_space.width > no_space.width,
             "\\quad should add significant space"
         );
+    }
+
+    #[test]
+    fn operators_are_spaced_by_their_neighbours_and_never_in_text() {
+        let gap = |tex: &str| layout_expr(tex).width - layout_expr(r"x,\,").width;
+        assert!((gap(r"x,\, -1") - layout_expr("-1").width).abs() < 1e-3);
+        assert!(layout_expr(r"\text{1=5}").width < layout_expr("1=5").width - 5.0);
     }
 
     #[test]

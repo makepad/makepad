@@ -88,7 +88,6 @@ use crate::{
     widget::*,
     widget_tree::CxWidgetExt,
 };
-use std::collections::HashMap;
 
 /// Where a column's text sits in its cells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -678,9 +677,9 @@ pub struct Table {
     unsortable: Vec<usize>,
 
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
     #[rust]
-    cells: HashMap<(usize, usize), WidgetRef>,
+    cells: FastHashMap<(usize, usize), WidgetRef>,
     /// The cells actually drawn this pass. A widget scrolled out of view
     /// keeps the area it last drew at, so events go only to these — without
     /// it a button off the top of the table stays pressable where it used
@@ -1516,7 +1515,7 @@ mod tests {
         let cells = parse_row_line("Kettle | 12.50 | @open | @");
         assert_eq!(cells[0], TableCell::text("Kettle"));
         assert_eq!(cells[1], TableCell::text("12.50"));
-        assert_eq!(cells[2], TableCell::Widget(live_id!(open)));
+        assert_eq!(cells[2], TableCell::Widget(id!(open)));
         assert_eq!(cells[3], TableCell::text("@"), "a bare @ names nothing");
     }
 

@@ -1,5 +1,6 @@
 use crate::{
     makepad_platform::*,
+    makepad_script::script_err_type_mismatch,
     widget_async::{CxSplashVmExt, SplashVmId},
 };
 use makepad_math::Vec4f;
@@ -215,13 +216,151 @@ pub enum Animate {
     No,
 }
 
+/// A map for the few entries an animator holds per group, state or `from`: a scan over a
+/// handful of ids beats hashing one, and up to `N` entries take no allocation. In insertion order.
+pub struct SmallIdMap<T, const N: usize>
+where
+    [(LiveId, T); N]: smallvec::Array<Item = (LiveId, T)>,
+{
+    entries: SmallVec<[(LiveId, T); N]>,
+}
+
+impl<T, const N: usize> Default for SmallIdMap<T, N>
+where
+    [(LiveId, T); N]: smallvec::Array<Item = (LiveId, T)>,
+{
+    fn default() -> Self {
+        Self { entries: SmallVec::new() }
+    }
+}
+
+impl<T, const N: usize> SmallIdMap<T, N>
+where
+    [(LiveId, T); N]: smallvec::Array<Item = (LiveId, T)>,
+{
+    pub fn get(&self, id: &LiveId) -> Option<&T> {
+        self.entries.iter().find(|(key, _)| key == id).map(|(_, value)| value)
+    }
+
+    pub fn get_mut(&mut self, id: &LiveId) -> Option<&mut T> {
+        self.entries.iter_mut().find(|(key, _)| key == id).map(|(_, value)| value)
+    }
+
+    pub fn contains_key(&self, id: &LiveId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn insert(&mut self, id: LiveId, value: T) -> Option<T> {
+        if let Some(old) = self.get_mut(&id) {
+            return Some(std::mem::replace(old, value));
+        }
+        self.entries.push((id, value));
+        None
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&LiveId, &T)> {
+        self.entries.iter().map(|(id, value)| (id, value))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Makes room in an empty map for the `count` entries about to go in, and no more.
+    fn size_for(&mut self, count: usize) {
+        if self.entries.is_empty() {
+            self.entries.reserve_exact(count);
+        }
+    }
+}
+
+impl<T, const N: usize> ScriptHook for SmallIdMap<T, N>
+where
+    [(LiveId, T); N]: smallvec::Array<Item = (LiveId, T)>,
+    T: ScriptApply + ScriptNew + 'static,
+{
+}
+
+impl<T, const N: usize> ScriptNew for SmallIdMap<T, N>
+where
+    [(LiveId, T); N]: smallvec::Array<Item = (LiveId, T)>,
+    T: ScriptApply + ScriptNew + 'static,
+{
+    fn script_type_id_static() -> ScriptTypeId {
+        ScriptTypeId::of_path("makepad_widgets_core::animator::SmallIdMap").with_args(&[T::script_type_id_static()])
+    }
+    fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
+        if let Some(obj) = value.as_object() {
+            return heap
+                .map_entries(obj)
+                .iter()
+                .all(|e| LiveId::script_type_check(heap, e.key) && T::script_type_check(heap, e.value));
+        }
+        value.is_nil() || heap.has_apply_transform(value)
+    }
+    fn script_default(_vm: &mut ScriptVm) -> ScriptValue {
+        NIL
+    }
+    fn script_new(_vm: &mut ScriptVm) -> Self {
+        Default::default()
+    }
+    fn script_proto_build(_vm: &mut ScriptVm, _props: &mut ScriptTypeProps) -> ScriptValue {
+        NIL
+    }
+}
+
+impl<T, const N: usize> ScriptApply for SmallIdMap<T, N>
+where
+    [(LiveId, T); N]: smallvec::Array<Item = (LiveId, T)>,
+    T: ScriptApply + ScriptNew + 'static,
+{
+    fn script_type_id(&self) -> ScriptTypeId {
+        <Self as ScriptNew>::script_type_id_static()
+    }
+    fn script_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, scope: &mut Scope, value: ScriptValue) {
+        if let Some(transformed) = vm.call_apply_transform(value) {
+            return self.script_apply(vm, apply, scope, transformed);
+        }
+        if let Some(obj) = value.as_object() {
+            self.clear();
+            for e in vm.heap().map_entries(obj) {
+                let id = LiveId::script_from_value(vm, e.key);
+                let value = T::script_from_value(vm, e.value);
+                self.insert(id, value);
+            }
+        } else if value.is_nil() {
+            self.clear()
+        } else {
+            script_err_type_mismatch!(vm.trap(), "wrong type in apply");
+        }
+    }
+    fn script_to_value(&self, vm: &mut ScriptVm) -> ScriptValue {
+        let obj = vm.heap_mut().new_object();
+        for (id, value) in self.iter() {
+            if vm.heap().allocation_error_pending() { break; }
+            let value = value.script_to_value(vm);
+            if vm.heap().allocation_error_pending() { break; }
+            vm.set_value_def(obj, *id, value);
+        }
+        obj.into()
+    }
+}
+
 /// Container for all states within a state group (e.g., hover: {off, on, drag})
 #[derive(Default, Script)]
 pub struct AnimatorGroup {
     #[live]
     default: LiveId,
     #[rust]
-    states: LiveIdMap<LiveId, AnimatorState>,
+    states: SmallIdMap<AnimatorState, 0>,
 }
 
 impl ScriptHook for AnimatorGroup {
@@ -237,6 +376,7 @@ impl ScriptHook for AnimatorGroup {
         };
 
         let mut process_map = |vm: &mut ScriptVm, entries: &[ScriptMapEntry]| {
+            self.states.size_for(entries.iter().filter(|e| e.key.as_id() != Some(id!(default))).count());
             for map_value in entries {
                 let key = map_value.key;
                 if let Some(key_id) = key.as_id() {
@@ -279,7 +419,7 @@ pub struct AnimatorState {
     #[live]
     pub ease: Option<Ease>,
     #[live]
-    pub from: LiveIdMap<LiveId, Play>,
+    pub from: SmallIdMap<Play, 1>,
     /// The state's target values. Held as a rooted ref, never a raw
     /// `ScriptObject`: a runtime `script_apply_eval!` (an app resizing its
     /// page slide distance, say) hands the animator objects from a temporary
@@ -362,6 +502,58 @@ mod reload_tests {
         assert!(!animator.is_animating());
     }
 
+    /// The states of a group survive the maps they are kept in: a later apply updates the states
+    /// it names and keeps the others, a state's `from` is replaced whole, and motions are picked
+    /// from it as before.
+    #[test]
+    fn applied_groups_and_from_maps_hold_what_the_script_says() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        let mut animator = Animator { vm_id: MAIN_SPLASH_VM_ID, ..Default::default() };
+        cx.with_vm(|vm| {
+            let value = vm.eval(script! {
+                use mod.prelude.widgets_internal.*
+                {
+                    hover: {
+                        default: @off
+                        off: AnimatorState{from: {all: Forward {duration: 0.1}} apply: {opacity: 0.0}}
+                        on: AnimatorState{
+                            from: {all: Forward {duration: 0.2} off: Snap down: Forward {duration: 0.4}}
+                            apply: {opacity: 1.0}
+                        }
+                        down: AnimatorState{apply: {opacity: 0.5}}
+                    }
+                    focus: {default: @off off: AnimatorState{apply: {focus: 0.0}}}
+                }
+            });
+            animator.script_apply(vm, &Apply::New, &mut Scope::empty(), value);
+            assert!(vm.take_errors().is_empty());
+        });
+        let secs = |animator: &Animator, state, from| animator.state_motion(id!(hover), state, Some(from)).map(|m| m.secs);
+        assert_eq!((animator.groups.len(), animator.groups.get(&id!(hover)).unwrap().states.len()), (2, 3));
+        assert_eq!(animator.groups.get(&id!(hover)).unwrap().default, id!(off));
+        assert_eq!(secs(&animator, id!(on), id!(off)), Some(0.0));
+        assert_eq!(secs(&animator, id!(on), id!(down)), Some(0.4));
+        assert_eq!(secs(&animator, id!(on), id!(other)), Some(0.2));
+        assert_eq!(secs(&animator, id!(down), id!(on)), Some(0.3), "the default motion");
+
+        cx.with_vm(|vm| {
+            let value = vm.eval(script! {
+                use mod.prelude.widgets_internal.*
+                {hover: {on: {from: {down: Forward {duration: 0.5}}}}}
+            });
+            animator.script_apply(vm, &Apply::Eval, &mut Scope::empty(), value);
+        });
+        assert_eq!(animator.groups.get(&id!(hover)).unwrap().states.len(), 3);
+        assert_eq!(secs(&animator, id!(on), id!(down)), Some(0.5));
+        assert_eq!(secs(&animator, id!(on), id!(off)), Some(0.3), "the old `from` is gone");
+
+        animator.cut(&mut cx, &[id!(hover), id!(on)]).unwrap();
+        assert!(animator.settled_in(&[id!(hover), id!(on)]) && animator.in_state(&cx, &[id!(focus), id!(off)]));
+        animator.cut(&mut cx, &[id!(hover), id!(off)]).unwrap();
+        assert_eq!(animator.current_states.len(), 1);
+    }
+
     /// `{slide: {hide: {apply: {offset}}}}` as a widget stylesheet or a
     /// runtime `script_apply_eval!` would hand it to the animator.
     fn slide_tree(vm: &mut ScriptVm, offset: f64) -> ScriptObject {
@@ -374,6 +566,31 @@ mod reload_tests {
         let tree = vm.new_object();
         vm.set_value_def(tree, id!(slide), slide);
         tree
+    }
+
+    /// One entry of `from` and two current states sit inside their maps, and a group's states
+    /// take one exactly sized block.
+    #[test]
+    fn an_animators_small_maps_take_at_most_one_allocation() {
+        let ids = [id!(off), id!(on), id!(down)];
+        let inline = crate::test_alloc::measured(|| {
+            let mut from = SmallIdMap::<Play, 1>::default();
+            from.insert(id!(all), Play::Snap);
+            let mut current = SmallIdMap::<LiveId, 2>::default();
+            current.insert(id!(hover), id!(on));
+            current.insert(id!(focus), id!(off));
+            assert_eq!(current.insert(id!(hover), id!(off)), Some(id!(on)));
+        });
+        assert_eq!(inline, 0);
+        let states = crate::test_alloc::measured(|| {
+            let mut states = SmallIdMap::<AnimatorState, 0>::default();
+            states.size_for(ids.len());
+            for id in ids {
+                states.insert(id, AnimatorState::default());
+            }
+            assert!(ids.iter().eq(states.iter().map(|(id, _)| id)));
+        });
+        assert_eq!(states, 1);
     }
 
     #[test]
@@ -465,12 +682,12 @@ pub struct Animator {
     #[rust]
     pub next_frame: NextFrame,
     #[rust]
-    pub groups: LiveIdMap<LiveId, AnimatorGroup>,
+    pub groups: SmallIdMap<AnimatorGroup, 0>,
     #[rust]
     vm_id: SplashVmId,
     /// Runtime: Current state for each state group
     #[rust]
-    current_states: LiveIdMap<LiveId, LiveId>,
+    current_states: SmallIdMap<LiveId, 2>,
     /// Runtime: Active animation tracks (one per state group that's animating)
     #[rust]
     tracks: Vec<AnimatorTrack>,
@@ -542,6 +759,7 @@ impl ScriptHook for Animator {
         }
 
         let mut process_map = |vm: &mut ScriptVm, entries: &[ScriptMapEntry]| {
+            self.groups.size_for(entries.len());
             for map_value in entries {
                 let key = map_value.key;
                 if let Some(group_id) = key.as_id() {

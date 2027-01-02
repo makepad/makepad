@@ -391,14 +391,14 @@ impl Default for PointerGlass {
 
 fn trail_ids() -> [LiveId; TRAIL_DROPS] {
     [
-        live_id!(trail_0),
-        live_id!(trail_1),
-        live_id!(trail_2),
-        live_id!(trail_3),
-        live_id!(trail_4),
-        live_id!(trail_5),
-        live_id!(trail_6),
-        live_id!(trail_7),
+        id!(trail_0),
+        id!(trail_1),
+        id!(trail_2),
+        id!(trail_3),
+        id!(trail_4),
+        id!(trail_5),
+        id!(trail_6),
+        id!(trail_7),
     ]
 }
 
@@ -457,7 +457,7 @@ impl PointerGlass {
         }
         if write && !redraw {
             let (field, drops) = self.values(now, setup.life);
-            glass.draw_vars.set_instance_on_area(cx, live_id!(pointer_field), &field);
+            glass.draw_vars.set_instance_on_area(cx, id!(pointer_field), &field);
             for (id, drop) in trail_ids().iter().zip(drops.iter()) {
                 glass.draw_vars.set_instance_on_area(cx, *id, drop);
             }
@@ -472,8 +472,8 @@ impl PointerGlass {
         let now = cx.seconds_since_app_start();
         if on {
             let (field, drops) = self.values(now, setup.life);
-            glass.draw_vars.set_uniform(cx, live_id!(trail_life), &[setup.life as f32]);
-            glass.draw_vars.set_dyn_instance(cx, live_id!(pointer_field), &field);
+            glass.draw_vars.set_uniform(cx, id!(trail_life), &[setup.life as f32]);
+            glass.draw_vars.set_dyn_instance(cx, id!(pointer_field), &field);
             for (id, drop) in trail_ids().iter().zip(drops.iter()) {
                 glass.draw_vars.set_dyn_instance(cx, *id, drop);
             }

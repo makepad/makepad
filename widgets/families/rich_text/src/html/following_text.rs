@@ -22,11 +22,11 @@ use crate::{
 fn is_block_tag(lc: LiveId) -> bool {
     matches!(
         lc,
-        live_id!(h1) | live_id!(h2) | live_id!(h3) | live_id!(h4) | live_id!(h5) | live_id!(h6)
-            | live_id!(p) | live_id!(pre) | live_id!(blockquote) | live_id!(br) | live_id!(hr) | live_id!(sep)
-            | live_id!(ul) | live_id!(ol) | live_id!(li)
-            | live_id!(table) | live_id!(thead) | live_id!(tbody) | live_id!(tr) | live_id!(th) | live_id!(td)
-            | live_id!(details) | live_id!(summary)
+        id!(h1) | id!(h2) | id!(h3) | id!(h4) | id!(h5) | id!(h6)
+            | id!(p) | id!(pre) | id!(blockquote) | id!(br) | id!(hr) | id!(sep)
+            | id!(ul) | id!(ol) | id!(li)
+            | id!(table) | id!(thead) | id!(tbody) | id!(tr) | id!(th) | id!(td)
+            | id!(details) | id!(summary)
     )
 }
 
@@ -474,7 +474,7 @@ impl StyleStacks<'_> {
                 Some(self.fixed_font_size_scale)
             }
             InlineStyleTag::Subscript | InlineStyleTag::Superscript => Some(SUB_SUP_FONT_SIZE_SCALE),
-            InlineStyleTag::Underline | InlineStyleTag::Strikethrough => None,
+            InlineStyleTag::Underline | InlineStyleTag::Strikethrough | InlineStyleTag::Mark => None,
         };
         if let Some(scale) = font_size_scale {
             if is_open {
@@ -791,7 +791,7 @@ fn find_following_room(
             // An open `<details>` draws its body on its summary's row, in a new paragraph.
             let line_end_index = following_text.node.index;
             let is_summary_end = !following_text.node.done()
-                && matches!(&doc.nodes[line_end_index - 1], HtmlNode::CloseTag { lc, .. } if *lc == live_id!(summary));
+                && matches!(&doc.nodes[line_end_index - 1], HtmlNode::CloseTag { lc, .. } if *lc == id!(summary));
             if !is_summary_end || collapsed_details_end.is_some() {
                 break;
             }
@@ -828,7 +828,7 @@ fn has_lines_after(
     collapsed_details_end: Option<usize>,
     has_template: impl Fn(LiveId) -> bool,
 ) -> bool {
-    let is_cell = |lc: LiveId| lc == live_id!(td) || lc == live_id!(th);
+    let is_cell = |lc: LiveId| lc == id!(td) || lc == id!(th);
     match &doc.nodes[line_end_index - 1] {
         HtmlNode::OpenTag { lc, .. } if is_cell(*lc) => false,
         HtmlNode::CloseTag { lc, .. } if is_cell(*lc) => {
@@ -839,17 +839,17 @@ fn has_lines_after(
             });
             match next_index.map(|index| (index, &doc.nodes[index])) {
                 Some((_, HtmlNode::OpenTag { lc, .. })) if is_cell(*lc) => false,
-                Some((index, HtmlNode::CloseTag { lc, .. })) if *lc == live_id!(tr) => {
+                Some((index, HtmlNode::CloseTag { lc, .. })) if *lc == id!(tr) => {
                     has_content_from(doc, index + 1, has_template)
                 }
                 _ => has_content_from(doc, line_end_index, has_template),
             }
         }
-        HtmlNode::CloseTag { lc, .. } if *lc == live_id!(summary) => {
+        HtmlNode::CloseTag { lc, .. } if *lc == id!(summary) => {
             has_content_from(doc, collapsed_details_end.unwrap_or(line_end_index), has_template)
         }
         // A `<br>` shows nothing itself, it just ends the line.
-        HtmlNode::OpenTag { lc, .. } if *lc == live_id!(br) => has_content_from(doc, line_end_index, has_template),
+        HtmlNode::OpenTag { lc, .. } if *lc == id!(br) => has_content_from(doc, line_end_index, has_template),
         // The tag that ends the line can show something itself, like a rule.
         _ => has_content_from(doc, line_end_index - 1, has_template),
     }
@@ -863,13 +863,13 @@ fn has_content_from(doc: &HtmlDoc, node_index: usize, has_template: impl Fn(Live
         match &doc.nodes[index] {
             HtmlNode::Text { start, end, all_ws } if start != end && !all_ws => return true,
             // We'd have stopped at anything before this `<br>`, so it's on an empty line and leaves a blank one.
-            HtmlNode::OpenTag { lc, .. } if *lc == live_id!(br) => return true,
+            HtmlNode::OpenTag { lc, .. } if *lc == id!(br) => return true,
             // Rules, list markers, and quote, code and table boxes show even without text.
             HtmlNode::OpenTag { lc, .. }
                 if matches!(
                     *lc,
-                    live_id!(hr) | live_id!(sep) | live_id!(li) | live_id!(blockquote) | live_id!(pre)
-                        | live_id!(td) | live_id!(th)
+                    id!(hr) | id!(sep) | id!(li) | id!(blockquote) | id!(pre)
+                        | id!(td) | id!(th)
                 ) =>
             {
                 return true;
@@ -1270,7 +1270,7 @@ mod tests {
     const BOLD: RunStyle = RunStyle { is_bold: true, ..PLAIN };
 
     fn has_test_template(template: LiveId) -> bool {
-        template == live_id!(a) || template == live_id!(span)
+        template == id!(a) || template == id!(span)
     }
 
     /// The style stacks outside of any style tag.

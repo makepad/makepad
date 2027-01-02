@@ -1,8 +1,8 @@
 //! SVG `<style>` CSS parser, full simple/compound/combinator selector matcher,
 //! `(id, class, tag)` specificity calculation, and `!important` cascade engine.
 
+use crate::scene::SvgProps;
 use crate::xml::XmlArena;
-use std::collections::HashMap;
 
 const MAX_CSS_BLOCK_DEPTH: usize = 16;
 
@@ -642,16 +642,18 @@ pub fn collect_element_props(
     arena: &XmlArena,
     node_idx: usize,
     rules: &[CssRule],
-) -> (HashMap<String, String>, Option<String>) {
-    let mut props = HashMap::new();
+) -> (SvgProps, Option<String>) {
     let Some(node) = arena.nodes.get(node_idx) else {
-        return (props, None);
+        return (SvgProps::default(), None);
     };
+
+    // Lowest priority first: a later value of a property replaces an earlier one.
+    let mut props: Vec<(&str, &str)> = Vec::with_capacity(node.attrs.len());
 
     // 1. Presentation attributes (lowest cascade priority)
     for (k, v) in &node.attrs {
         if k != "style" {
-            props.insert(k.clone(), v.clone());
+            props.push((k, v));
         }
     }
 
@@ -672,7 +674,7 @@ pub fn collect_element_props(
                 if d.name == "transform" {
                     css_transform = Some(d.value.clone());
                 }
-                props.insert(d.name.clone(), d.value.clone());
+                props.push((&d.name, &d.value));
             }
         }
     }
@@ -682,7 +684,7 @@ pub fn collect_element_props(
             if d.name == "transform" {
                 css_transform = Some(d.value.clone());
             }
-            props.insert(d.name.clone(), d.value.clone());
+            props.push((&d.name, &d.value));
         }
     }
     // 4. `!important` stylesheet declarations
@@ -692,7 +694,7 @@ pub fn collect_element_props(
                 if d.name == "transform" {
                     css_transform = Some(d.value.clone());
                 }
-                props.insert(d.name.clone(), d.value.clone());
+                props.push((&d.name, &d.value));
             }
         }
     }
@@ -702,9 +704,9 @@ pub fn collect_element_props(
             if d.name == "transform" {
                 css_transform = Some(d.value.clone());
             }
-            props.insert(d.name.clone(), d.value.clone());
+            props.push((&d.name, &d.value));
         }
     }
 
-    (props, css_transform)
+    (SvgProps::from_cascade(props), css_transform)
 }

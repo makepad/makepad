@@ -1036,13 +1036,13 @@ impl Widget for SvgSelect {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(select) || method == live_id!(deselect) {
+        if method == id!(select) || method == id!(deselect) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
                     if let Some(id) = vm.cast_to_owned_string(value, "picking a region") {
                         vm.with_cx_mut(|cx| {
-                            if method == live_id!(select) {
+                            if method == id!(select) {
                                 self.select(cx, &id);
                             } else {
                                 self.deselect(cx, &id);
@@ -1053,11 +1053,11 @@ impl Widget for SvgSelect {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(clear) {
+        if method == id!(clear) {
             vm.with_cx_mut(|cx| self.clear_selection(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(selection) {
+        if method == id!(selection) {
             let text = self.selected.join(" ");
             let str_val = vm.new_string(&text);
             return ScriptAsyncResult::Return(str_val.into());

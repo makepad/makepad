@@ -622,7 +622,7 @@ impl Widget for CodeBlock {
         method: LiveId,
         _args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(copy) {
+        if method == id!(copy) {
             vm.with_cx_mut(|cx| self.copy(cx));
             return ScriptAsyncResult::Return(NIL);
         }

@@ -1288,7 +1288,7 @@ impl Widget for DropDown {
         }
         let uid = self.widget_uid();
         let opening_release = self.opening_digit.and_then(|digit| match event {
-            Event::MouseUp(e) if digit == live_id!(mouse).into() && e.button == MouseButton::PRIMARY => {
+            Event::MouseUp(e) if digit == id!(mouse).into() && e.button == MouseButton::PRIMARY => {
                 Some((e.abs, false))
             }
             Event::TouchUpdate(e) => e.touches.iter().find_map(|touch| {
@@ -1532,10 +1532,23 @@ impl DropDownRef {
         }
     }
 
+    /// Redraws only when the list changes: callers re-assert it every frame.
     pub fn set_labels(&self, cx: &mut Cx, labels: Vec<String>) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.labels = labels;
-            inner.draw_bg.redraw(cx);
+            if inner.labels != labels {
+                inner.labels = labels;
+                inner.draw_bg.redraw(cx);
+            }
+        }
+    }
+
+    /// [`Self::set_labels`] from borrowed labels: an unchanged list allocates nothing.
+    pub fn set_labels_slice(&self, cx: &mut Cx, labels: &[&str]) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.labels != labels {
+                inner.labels = labels.iter().map(|label| label.to_string()).collect();
+                inner.draw_bg.redraw(cx);
+            }
         }
     }
 

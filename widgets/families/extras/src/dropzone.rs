@@ -2545,7 +2545,7 @@ impl Widget for ImageWell {
         // see. A `src` declared in the DSL is fetched by the image's OWN
         // draw, so a slot only drawn once it already had a picture would
         // never get one. Empty, it is given no room at all.
-        cx.widget_tree_insert_child(self.uid, live_id!(picture), self.picture.clone());
+        cx.widget_tree_insert_child(self.uid, id!(picture), self.picture.clone());
         let picture_size = if showing { rect.size } else { dvec2(0.0, 0.0) };
         let _ = self.picture.draw_walk(
             cx,

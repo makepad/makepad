@@ -103,7 +103,7 @@
     /// read it takes still goes through `sample_at`: the whole-texel snap and
     /// the channel-order-corrected read are what a panel skin shown on the
     /// web target needs just as much as a photograph does. The branch comes
-    /// first in `get_color`, before the framing test, which is what keeps a
+    /// first in `special_color`, before the framing test, which is what keeps a
     /// sliced picture from ever drawing a bar. The tiling and the half-texel
     /// clamp are the axis function's own, so they are pinned there.
     #[test]
@@ -117,6 +117,12 @@
             "slicing turned on does not return the sliced colour: {branch}"
         );
         let get_color = function_body(&source, "vec4 io_get_color(");
+        let special = block_from(&get_color, "rustinst_slice_mode.x", 3);
+        assert!(
+            special.contains("io_special_color()"),
+            "a sliced picture does not leave the ordinary path: {special}"
+        );
+        let get_color = function_body(&source, "vec4 io_special_color(");
         let sliced = get_color.find("rustinst_slice_mode.x > 0.0");
         let framed = get_color.find("rustinst_image_dim_w <= 0.0");
         assert!(
@@ -134,11 +140,12 @@
             assert!(axis.contains(call), "the slice axis has no {call}: {axis}");
         }
         // `sample2d` is the corrected read on every backend (the `_bgra`
-        // twin is gone), so what is pinned is that only `sample_at` takes it.
+        // twin is gone), so what is pinned is that only `sample_at` takes it,
+        // beside the ordinary picture's one direct read.
         let helper = function_body(&source, "vec4 io_sample_at(");
         assert_eq!(
             source.matches("sample2d(").count(),
-            helper.matches("sample2d(").count(),
+            1 + helper.matches("sample2d(").count(),
             "a read in the picture's shader skips sample_at: {source}"
         );
         });
@@ -203,9 +210,18 @@
             source.contains("sample2d("),
             "the picture does not read its texture through the corrected helper"
         );
+        // The ordinary picture's one read is direct, and only where no mode is set.
+        let ordinary = function_body(&source, "vec4 io_get_color(");
+        let gate = ordinary.find("abs(rustinst_sample_mode)");
+        let direct = ordinary.find("sample2d(");
+        assert!(
+            matches!((gate, direct), (Some(gate), Some(direct)) if gate < direct),
+            "the direct read is not kept from the whole-texel modes: {ordinary}"
+        );
+        assert_eq!(ordinary.matches("sample2d(").count(), 1, "{ordinary}");
         assert_eq!(
             source.matches("sample2d(").count(),
-            function_body(&source, "vec4 io_sample_at(").matches("sample2d(").count(),
+            1 + function_body(&source, "vec4 io_sample_at(").matches("sample2d(").count(),
             "a read in the picture's shader skips sample_at"
         );
         // A whole texel is had by snapping, and the snapped coordinate is
@@ -264,6 +280,18 @@
         assert!(
             bar.contains("1.0001"),
             "the framing test lost the slack that keeps an edge fragment out of the bar: {bar}"
+        );
+        // The ordinary picture tests the same framing, before the caller's pan.
+        let ordinary = function_body(&source, "vec4 io_get_color(");
+        let framed = line_with(&ordinary, "l_framed =");
+        assert!(
+            framed.contains("rustinst_fit_scale") && framed.contains("rustinst_fit_pan")
+                && !framed.contains("rustinst_image_pan"),
+            "the ordinary bar is not decided by the framing alone: {framed}"
+        );
+        assert!(
+            ordinary.contains("> 0.5001") && ordinary.contains("rustinst_letterbox_color"),
+            "the ordinary picture lost its bar or the slack at its edge: {ordinary}"
         );
         // And the read itself tests nothing: past the edge of an unrotated
         // picture is the edge texel, exactly as it always was.

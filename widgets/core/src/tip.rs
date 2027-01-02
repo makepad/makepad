@@ -641,6 +641,18 @@ impl Widget for Tip {
         makepad_platform::a11y::set_string(&mut node.description, &self.text);
     }
 
+    /// State-aware tips ("Open output window" / "Close output window"). Only a raised tip has
+    /// words on screen to draw again; the wrapper itself draws none.
+    fn set_text(&mut self, cx: &mut Cx, text: &str) {
+        if self.text != text {
+            text.clone_into(&mut self.text);
+            self.refresh_request = self.reports_tip();
+            if self.refresh_request {
+                self.area().redraw(cx);
+            }
+        }
+    }
+
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // A hidden child leaves no walk behind, so neither does its
         // wrapper: an empty Fit box would still take the parent's spacing,
@@ -813,7 +825,7 @@ impl Widget for Tip {
                     if !self.focus_pending_or_held(cx) {
                         self.pressed = false;
                     }
-                } else if self.pressed && self.finger.is_none() && cancel.digit_id == live_id!(mouse).into() {
+                } else if self.pressed && self.finger.is_none() && cancel.digit_id == id!(mouse).into() {
                     if !self.focus_pending_or_held(cx) {
                         self.pressed = false;
                     }
@@ -887,18 +899,6 @@ impl Widget for Tip {
                 self.pressed = false;
             }
             _ => {}
-        }
-    }
-}
-
-impl TipRef {
-    /// State-aware tips ("Open output window" / "Close output window").
-    pub fn set_text(&self, text: &str) {
-        if let Some(mut inner) = self.borrow_mut() {
-            if inner.text != text {
-                text.clone_into(&mut inner.text);
-                inner.refresh_request = inner.reports_tip();
-            }
         }
     }
 }

@@ -219,7 +219,7 @@
         let mut tall = cx.with_vm(View::script_new_with_default);
         tall.walk = Walk::fixed(PANE.x, PANE.y * 4.0);
         view.children
-            .push((live_id!(tall), WidgetRef::new_with_inner(Box::new(tall))));
+            .push((id!(tall), WidgetRef::new_with_inner(Box::new(tall))));
 
         let pass = DrawPass::new(cx);
         pass.set_size(cx, PANE);
@@ -358,7 +358,7 @@
         let seen = Rc::new(Cell::new(0));
         let uid = WidgetUid::new();
         let counter = Counter { uid, counts, seen: seen.clone() };
-        view.children.push((live_id!(counter), WidgetRef::new_with_inner(Box::new(counter))));
+        view.children.push((id!(counter), WidgetRef::new_with_inner(Box::new(counter))));
         (uid, seen)
     }
 
@@ -378,8 +378,8 @@
         let (a, (_, a_frames)) = branch(&mut cx);
         let (b, (b_counter, b_frames)) = branch(&mut cx);
         let b_view = b.widget_uid();
-        root.children.push((live_id!(a), a));
-        root.children.push((live_id!(b), b));
+        root.children.push((id!(a), a));
+        root.children.push((id!(b), b));
         let root = WidgetRef::new_with_inner(Box::new(root));
         set_ui_root(&mut cx, &root);
         cx.global::<Mounted>().0 = root.clone();

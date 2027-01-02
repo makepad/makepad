@@ -8,7 +8,6 @@ use crate::document::{SvgAnimate, SvgAnimateTransform, SvgStyle, ViewBox};
 use crate::path::VectorPath;
 use crate::transform::{SvgTransformOp, Transform2d};
 use crate::values::{PreserveAspectRatio, SvgLen};
-use std::collections::HashMap;
 // ---- Full SVG 2 Core v2 Scene Nodes ----
 
 #[derive(Clone, Debug)]
@@ -96,6 +95,27 @@ pub struct SvgSceneNode {
     pub prepared_path_anims: Vec<PreparedPathAnim>,
 }
 
+/// An element's cascaded properties, one value per name, sorted by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SvgProps(Vec<(String, String)>);
+
+impl SvgProps {
+    /// Keeps each name's last value in `cascade`, which runs from the lowest priority to the
+    /// highest. Only the values kept are copied.
+    pub fn from_cascade(mut cascade: Vec<(&str, &str)>) -> Self {
+        // reversed, a stable sort puts each name's winner first
+        cascade.reverse();
+        cascade.sort_by_key(|(name, _)| *name);
+        cascade.dedup_by_key(|(name, _)| *name);
+        Self(cascade.into_iter().map(|(name, value)| (name.to_owned(), value.to_owned())).collect())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&String> {
+        let at = self.0.binary_search_by(|(k, _)| k.as_str().cmp(name)).ok()?;
+        Some(&self.0[at].1)
+    }
+}
+
 /// Unresolved element subtree stored in `defs.nodes_by_id` and `SvgSymbol` so `<use>`
 /// shadow instances inherit `fill`/`stroke`/`color` from their `<use>` host per SVG 2.
 #[derive(Clone, Debug, Default)]
@@ -103,7 +123,7 @@ pub struct UnresolvedNode {
     pub tag: String,
     pub id: Option<String>,
     pub attrs: Vec<(String, String)>,
-    pub own_props: HashMap<String, String>,
+    pub own_props: SvgProps,
     pub css_transform: Option<String>,
     pub text: String,
     /// A `<foreignObject>` element as written in the source; empty otherwise.

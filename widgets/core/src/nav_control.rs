@@ -40,7 +40,7 @@ impl NavControl {
                 cx.send_trigger(
                     prev_area,
                     Trigger {
-                        id: live_id!(scroll_focus_nav),
+                        id: id!(scroll_focus_nav),
                         from: next_area,
                     },
                 );

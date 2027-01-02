@@ -270,6 +270,8 @@ struct BgCache {
     /// The rendered inputs: shader, density, instance and uniform values (as
     /// bits; empty: nothing rendered yet), and the bound textures.
     key: Vec<u32>,
+    /// The key of the draw at hand, built here and swapped with `key` when it differs.
+    scratch_key: Vec<u32>,
     textures: [Option<TextureId>; DRAW_CALL_TEXTURE_SLOTS],
     /// When a clock-reading background was last rendered.
     rendered_at: f64,
@@ -283,7 +285,7 @@ impl BgCache {
         let pass = DrawPass::new(cx);
         let texture = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true });
         pass.set_color_texture(cx, &texture, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
-        Self { pass, list, texture, blit, key: Vec::new(), textures: [None; DRAW_CALL_TEXTURE_SLOTS], rendered_at: f64::NEG_INFINITY }
+        Self { pass, list, texture, blit, key: Vec::new(), scratch_key: Vec::new(), textures: [None; DRAW_CALL_TEXTURE_SLOTS], rendered_at: f64::NEG_INFINITY }
     }
 
     /// Draws the picture's quad over the view's rect (`begin`), in place of the background.
@@ -306,7 +308,8 @@ impl BgCache {
         bg.rect_pos = vec2(0.0, 0.0);
         bg.rect_size = vec2(size.x as f32, size.y as f32);
         bg.draw_vars.ensure_compiled(cx);
-        let mut key = Vec::with_capacity(self.key.len().max(64));
+        let key = &mut self.scratch_key;
+        key.clear();
         key.push(bg.draw_vars.draw_shader_id.map_or(u32::MAX, |s| s.index as u32));
         key.push((cx.current_dpi_factor() as f32).to_bits());
         key.extend(bg.draw_vars.as_slice().iter().map(|v| v.to_bits()));
@@ -316,8 +319,8 @@ impl BgCache {
         let now = cx.cx.seconds_since_app_start();
         let due = clock && (hz <= 0.0 || now - self.rendered_at >= 1.0 / hz);
         cx.make_child_pass(&self.pass);
-        if key != self.key || textures != self.textures || due {
-            self.key = key;
+        if self.scratch_key != self.key || textures != self.textures || due {
+            std::mem::swap(&mut self.key, &mut self.scratch_key);
             self.textures = textures;
             self.rendered_at = now;
             cx.begin_pass(&self.pass, None);
@@ -1144,7 +1147,7 @@ impl Widget for View {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(render) || method == live_id!(render_style) {
+        if method == id!(render) || method == id!(render_style) {
             // `me` protos off `self.source`, and the caller's `args` object
             // travels into the VM that owns `on_render` — both are heap values,
             // and a heap value means nothing outside the heap that minted it.
@@ -1452,6 +1455,7 @@ impl Widget for View {
         }
     }
 
+    #[cfg_attr(relax, relax(hot))]
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // the beginning state
         if self.draw_state.begin(cx, DrawState::Drawing(0, false)) {

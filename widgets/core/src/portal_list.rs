@@ -16,6 +16,7 @@ use {
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
             rubber_band_touch_range,
         },
+        ui::{first_actions, owned_action_name, picked_check, picked_click, picked_item, picked_slide, ActionVec, Ui, WidgetUi},
         widget::*,
         widget_async::CxSplashVmExt,
         widget_tree::CxWidgetExt,
@@ -1037,9 +1038,10 @@ pub struct PortalList {
     /// Skipped items leave gaps in the drawn ids, so `first_id + visible_items` can't be used to find it.
     #[rust]
     last_visible_id: Option<usize>,
-    /// Scratch list of the live item ids, for sending events to them in order.
+    /// The live items by id, each with its slot in `items`, for sending events to them in order.
+    /// Kept between events and sorted again when it no longer matches `items`.
     #[rust]
-    event_item_ids: Vec<usize>,
+    event_order: Vec<(usize, u32)>,
     /// The items that `keep_nearby_items` kept alive but that weren't drawn last time, by item id.
     ///
     /// They get every event except pointer events, and their animations wait until they're drawn again.
@@ -2212,6 +2214,50 @@ impl PortalList {
         None
     }
 
+    /// Draws `len` rows of one `template`, `show` filling each on its way to the screen.
+    pub fn draw_rows(
+        &mut self,
+        cx: &mut Cx2d,
+        scope: &mut Scope,
+        len: usize,
+        template: LiveId,
+        mut show: impl FnMut(&mut Ui<'_>, usize),
+    ) {
+        self.draw_rows_dyn(cx, scope, len, &mut |_| template, &mut show);
+    }
+
+    /// [`Self::draw_rows`] with a template picked per row (headers, separators, empty rows).
+    pub fn draw_rows_with(
+        &mut self,
+        cx: &mut Cx2d,
+        scope: &mut Scope,
+        len: usize,
+        mut template: impl FnMut(usize) -> LiveId,
+        mut show: impl FnMut(&mut Ui<'_>, usize),
+    ) {
+        self.draw_rows_dyn(cx, scope, len, &mut template, &mut show);
+    }
+
+    fn draw_rows_dyn(
+        &mut self,
+        cx: &mut Cx2d,
+        scope: &mut Scope,
+        len: usize,
+        template: &mut dyn FnMut(usize) -> LiveId,
+        show: &mut dyn FnMut(&mut Ui<'_>, usize),
+    ) {
+        self.set_item_range(cx, 0, len);
+        while let Some(index) = self.next_visible_item(cx) {
+            // A list with room left asks past its end; drawing nothing there ends it.
+            if index >= len {
+                continue;
+            }
+            let row = self.item(cx, index, template(index));
+            show(&mut row.ui(cx), index);
+            row.draw_all(cx, scope);
+        }
+    }
+
     /// Creates a new widget from the given `template` or returns an existing widget,
     /// if one already exists with the same `entry_id`.
     pub fn item(&mut self, cx: &mut Cx, entry_id: usize, template: LiveId) -> WidgetRef {
@@ -2302,8 +2348,6 @@ impl PortalList {
         entry_id: usize,
         template: LiveId,
     ) -> (WidgetRef, bool) {
-        use std::collections::hash_map::Entry;
-
         if let Some(template_ref) = self.templates.get(&template) {
             let template_value: ScriptValue = template_ref.as_object().into();
             // Instantiate items in the VM whose heap actually minted the template.
@@ -2320,7 +2364,7 @@ impl PortalList {
                 return (WidgetRef::empty(), false);
             };
             let entry = self.items.entry(entry_id);
-            if let Entry::Occupied(occupied) = &entry {
+            if let ComponentEntry::Occupied(occupied) = &entry {
                 if occupied.get().template == template {
                     return (occupied.get().widget.clone(), true);
                 }
@@ -2341,8 +2385,8 @@ impl PortalList {
             };
             let item = WidgetItem { template, widget: widget.clone() };
             match entry {
-                Entry::Vacant(slot) => { slot.insert(item); }
-                Entry::Occupied(mut slot) => { slot.insert(item); }
+                ComponentEntry::Vacant(slot) => { slot.insert(item); }
+                ComponentEntry::Occupied(mut slot) => { slot.insert(item); }
             }
             cx.widget_tree_insert_child(self.uid, LiveId(entry_id as u64), widget.clone());
             cx.widget_tree_mark_dirty(self.uid);
@@ -2469,11 +2513,6 @@ impl PortalList {
         self.parked_items.retain_mut(|item| {
             let Some(id) = remap(item.item_id) else { return false };
             item.item_id = id;
-            true
-        });
-        self.event_item_ids.retain_mut(|id| {
-            let Some(new_id) = remap(*id) else { return false };
-            *id = new_id;
             true
         });
         let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
@@ -3031,7 +3070,7 @@ impl PortalList {
     /// Whether something else holds the mouse, so our drag scroll leaves the press to it. A widget inside us
     /// that didn't claim its drag, like a button, doesn't count, since we take its press over once it's a drag.
     fn is_mouse_held_outside_drag_scroll(&self, cx: &Cx) -> bool {
-        let mouse: DigitId = live_id!(mouse).into();
+        let mouse: DigitId = id!(mouse).into();
         if cx.fingers.is_drag_claimed(mouse) || cx.fingers.is_press_held_outside(mouse, self.area) {
             cx.fingers.is_mouse_held_outside_scrollers(&[self.area])
         } else {
@@ -3481,35 +3520,54 @@ impl PortalList {
         let list_top = list_rect.pos.index(vi);
         let list_bottom = list_top + list_rect.size.index(vi);
 
-        // Find visible items (those with non-zero rects) and their bounds
-        // Items in the map may include non-visible items with zero rects
+        let above_list = mouse_pos < list_top;
+        let below_list = mouse_pos > list_bottom;
+
+        // One pass over the items finds the bounds of the visible ones (those with non-zero
+        // rects), the item under the mouse, and the item directly above it.
         let mut first_visible_id: Option<usize> = None;
         let mut last_visible_id: Option<usize> = None;
         let mut bottom_edge = list_top;
+        let mut item_above: Option<(usize, f64)> = None; // (item_id, bottom_edge)
 
         for (&item_id, item) in self.items.iter() {
-            let rect = item.widget.area().clipped_rect(cx);
-            if !self.is_parked(item_id) && rect.size.index(vi) > 0.0 {
-                if first_visible_id.is_none() || item_id < first_visible_id.unwrap() {
-                    first_visible_id = Some(item_id);
+            if self.is_parked(item_id) {
+                continue;
+            }
+            let area = item.widget.area();
+            let rect = area.clipped_rect(cx);
+            if rect.size.index(vi) > 0.0 {
+                first_visible_id = Some(first_visible_id.map_or(item_id, |id| id.min(item_id)));
+                last_visible_id = Some(last_visible_id.map_or(item_id, |id| id.max(item_id)));
+                bottom_edge = bottom_edge.max(rect.pos.index(vi) + rect.size.index(vi));
+            }
+            if above_list || below_list {
+                continue;
+            }
+
+            let item_rect = area.rect(cx);
+            if item_rect.contains(abs) {
+                if let Some(char_idx) = item.widget.selection_point_to_char_index(cx, abs) {
+                    return Some((item_id, char_idx));
                 }
-                if last_visible_id.is_none() || item_id > last_visible_id.unwrap() {
-                    last_visible_id = Some(item_id);
-                }
-                let item_bottom = rect.pos.index(vi) + rect.size.index(vi);
-                if item_bottom > bottom_edge {
-                    bottom_edge = item_bottom;
-                }
+            }
+            let item_bottom = item_rect.pos.index(vi) + item_rect.size.index(vi);
+            if item_rect.size.index(vi) > 0.0
+                && item_bottom <= mouse_pos
+                && item_above.is_none_or(|(_, bottom)| item_bottom > bottom)
+            {
+                item_above = Some((item_id, item_bottom));
             }
         }
 
         let first_id = first_visible_id.unwrap_or(self.first_id);
         let last_id = last_visible_id.unwrap_or(self.first_id);
 
-        // Check if mouse is above or below the viewport
-        if mouse_pos < list_top {
+        if above_list {
             return Some((first_id, 0));
-        } else if mouse_pos > list_bottom {
+        }
+        // Below the viewport, or inside it but past the last item: snap to the end of that item.
+        if below_list || mouse_pos > bottom_edge {
             let text_len = self
                 .items
                 .get(&last_id)
@@ -3518,53 +3576,8 @@ impl PortalList {
             return Some((last_id, text_len));
         }
 
-        // Mouse is within the viewport - find which item contains this position
-        for (item_id, item) in self.items.iter() {
-            let item_rect = item.widget.area().rect(cx);
-            if !self.is_parked(*item_id) && item_rect.contains(abs) {
-                // Found the item, now get char index
-                let char_idx = item.widget.selection_point_to_char_index(cx, abs);
-                if let Some(char_idx) = char_idx {
-                    return Some((*item_id, char_idx));
-                }
-            }
-        }
-        // Mouse is inside viewport but not in any item (gap between items or empty space)
-        // Find the closest item boundary and snap to it
-
-        // Snap to end of last item if below all items
-        if mouse_pos > bottom_edge {
-            let text_len = self
-                .items
-                .get(&last_id)
-                .map(|item| item.widget.selection_text_len())
-                .unwrap_or(0);
-            return Some((last_id, text_len));
-        }
-
-        // Mouse is in a gap between items - find the item directly above
-        // For selection purposes, gaps belong to the item above (snap to end of that item)
-        let mut item_above: Option<(usize, f64)> = None; // (item_id, bottom_edge)
-
-        for (item_id, item) in self.items.iter() {
-            let item_rect = item.widget.area().rect(cx);
-            let item_top = item_rect.pos.index(vi);
-            let item_bottom = item_top + item_rect.size.index(vi);
-
-            // Skip items with zero-size rects (not currently visible)
-            if self.is_parked(*item_id) || item_rect.size.index(vi) <= 0.0 {
-                continue;
-            }
-
-            // Item is above the mouse position
-            if item_bottom <= mouse_pos {
-                if item_above.is_none() || item_bottom > item_above.unwrap().1 {
-                    item_above = Some((*item_id, item_bottom));
-                }
-            }
-        }
-
-        // Snap to end of item above
+        // Mouse is in a gap between items. For selection purposes, gaps belong to the item
+        // above (snap to end of that item).
         if let Some((above_id, _)) = item_above {
             let text_len = self
                 .items
@@ -3593,6 +3606,17 @@ impl PortalList {
     pub fn get_selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
         selection_range(self.selection_anchor, self.selection_cursor)
     }
+}
+
+/// Makes `order` the live item ids in ascending order, each with its slot in `ids`. While the
+/// items are the same ones in the same slots, this only compares them.
+fn sync_event_order(order: &mut Vec<(usize, u32)>, ids: &[usize]) {
+    if order.len() == ids.len() && order.iter().all(|&(id, slot)| ids.get(slot as usize) == Some(&id)) {
+        return;
+    }
+    order.clear();
+    order.extend(ids.iter().enumerate().map(|(slot, &id)| (id, slot as u32)));
+    order.sort_unstable();
 }
 
 /// The selection between `anchor` and `cursor` (item, byte index), in
@@ -3936,10 +3960,7 @@ impl Widget for PortalList {
 
     /// Spawns the rows it can show: its `scan:` list, else every template.
     fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
-        let mut templates: Vec<(LiveId, ScriptObject)> = self.templates.iter().map(|(id, t)| (*id, t.as_object())).collect();
-        templates.sort_by_key(|(id, _)| id.0);
-        let source = self.source.as_object();
-        self.scan_spawned.spawn(cx, scan, scope, source, &templates);
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -3987,7 +4008,7 @@ impl PortalList {
         // A mouse press that something outside us already holds (like an overlay drawn over us) is never ours to take over.
         if let Event::MouseDown(e) = event {
             if self.drag_scrolling && !e.handled.get().is_empty() {
-                cx.fingers.mark_press_as_held_outside(live_id!(mouse).into(), self.area);
+                cx.fingers.mark_press_as_held_outside(id!(mouse).into(), self.area);
             }
         }
 
@@ -4142,7 +4163,7 @@ impl PortalList {
                 Event::MouseUp(e) => {
                     pass_through_to_children = cx
                         .fingers
-                        .is_digit_captured_elsewhere(live_id!(mouse).into(), self.area)
+                        .is_digit_captured_elsewhere(id!(mouse).into(), self.area)
                         || (!self.is_selecting && self.point_hits_interactive_item(cx, e.abs));
                 }
                 Event::TouchUpdate(e) => {
@@ -4211,9 +4232,9 @@ impl PortalList {
             Event::MouseDown(e)
                 if e.button.is_primary()
                     && e.handled.get().is_empty()
-                    && bar_digit != Some(live_id!(mouse).into()) =>
+                    && bar_digit != Some(id!(mouse).into()) =>
             {
-                vec![(e.abs, live_id!(mouse).into())]
+                vec![(e.abs, id!(mouse).into())]
             }
             Event::TouchUpdate(e) => e
                 .touches
@@ -4229,7 +4250,7 @@ impl PortalList {
         };
         match event {
             Event::MouseUp(e) if e.button.is_primary() => {
-                let mouse: DigitId = live_id!(mouse).into();
+                let mouse: DigitId = id!(mouse).into();
                 self.pressed_rows.retain(|(_, d)| *d != mouse);
             }
             Event::TouchUpdate(e) => {
@@ -4294,17 +4315,15 @@ impl PortalList {
             // Iterate in visual order (by item_id) for deterministic event handling.
             // Walk the live ids themselves rather than everything between the smallest and
             // largest one, which can be far apart with a long skipped range between them.
-            let mut item_ids = std::mem::take(&mut self.event_item_ids);
-            item_ids.clear();
-            item_ids.extend(self.items.keys().copied());
-            item_ids.sort_unstable();
+            let mut order = std::mem::take(&mut self.event_order);
+            sync_event_order(&mut order, self.items.keys().as_slice());
             // Hidden views still get finger-ups, long presses and drops, but parked items can't,
             // since a texture-cached subtree's areas stay valid at their old spot.
             let is_pointer_event = event.requires_visibility()
                 || matches!(event, Event::MouseUp(_) | Event::LongPress(_) | Event::Drag(_) | Event::Drop(_));
             let is_next_frame = matches!(event, Event::NextFrame(_));
-            for &item_id in &item_ids {
-                let Some(item) = self.items.get_mut(&item_id) else { continue };
+            for &(item_id, slot) in &order {
+                let Some((_, item)) = self.items.get_by_index_mut(slot as usize) else { continue };
                 let item_uid = item.widget.widget_uid();
                 let mut deliver = |cx: &mut Cx| cx.group_widget_actions(uid, item_uid, |cx| {
                     item.widget.handle_event(cx, event, scope);
@@ -4323,7 +4342,7 @@ impl PortalList {
                     Err(_) => deliver(cx),
                 }
             }
-            self.event_item_ids = item_ids;
+            self.event_order = order;
         }
         cx.end_scroll_container(container_axes);
     }
@@ -5612,6 +5631,47 @@ impl PortalListRef {
                 }
             }
         }
+    }
+
+    /// The buttons and radio buttons clicked in this list, as the row and the control's name
+    /// in it. A control that is itself the row goes by its template's name.
+    pub fn row_clicks(&self, cx: &Cx, actions: &Actions) -> ActionVec<(usize, LiveId)> {
+        self.row_actions(cx, actions, picked_click, |row, name, ()| (row, name))
+    }
+
+    /// The check boxes changed in this list and what each now says; see [`Self::row_clicks`].
+    pub fn row_checks(&self, cx: &Cx, actions: &Actions) -> ActionVec<(usize, LiveId, bool)> {
+        self.row_actions(cx, actions, picked_check, |row, name, on| (row, name, on))
+    }
+
+    /// The sliders moved in this list and their values; see [`Self::row_clicks`].
+    pub fn row_sliders(&self, cx: &Cx, actions: &Actions) -> ActionVec<(usize, LiveId, f64)> {
+        self.row_actions(cx, actions, picked_slide, |row, name, value| (row, name, value))
+    }
+
+    /// The drop-downs changed in this list and the item each picked; see [`Self::row_clicks`].
+    pub fn row_dropdowns(&self, cx: &Cx, actions: &Actions) -> ActionVec<(usize, LiveId, usize)> {
+        self.row_actions(cx, actions, picked_item, |row, name, item| (row, name, item))
+    }
+
+    fn row_actions<T, R>(
+        &self,
+        cx: &Cx,
+        actions: &Actions,
+        pick: fn(&WidgetAction) -> Option<T>,
+        found: fn(usize, LiveId, T) -> R,
+    ) -> ActionVec<R> {
+        let Some(list) = self.borrow() else { return ActionVec::Empty };
+        first_actions(actions, pick, |action, value| {
+            let group = action.group.as_ref().filter(|group| group.group_uid == list.uid)?;
+            let (row, item) = list.items.iter().find(|(_, item)| item.widget.widget_uid() == group.item_uid)?;
+            let name = if action.widget_uid == group.item_uid {
+                item.template
+            } else {
+                owned_action_name(&item.widget, cx, action.widget_uid)?
+            };
+            Some(found(*row, name, value))
+        })
     }
 
     pub fn any_items_with_actions(&self, actions: &Actions) -> bool {

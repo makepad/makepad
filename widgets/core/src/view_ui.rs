@@ -386,23 +386,20 @@ script_mod! {
             /** the ink a shaded shoulder and the occlusion are tinted toward */
             material_shadow_ink: uniform(theme.color_material_shadow)
 
-            pixel: fn() {
+            // A theme with a material draws the whole view here.
+            // THE MATERIAL. Behind a uniform, so a stock theme pays one
+            // compare per draw call and draws exactly what it always did.
+            // A raised rounded view is `ReliefView`'s raised face read
+            // from the theme: the cast shadow, contact and lip go UNDER
+            // the face (the `sdf.clear` idiom of `RoundedShadowView`),
+            // and the face itself is lit by `Material.face`. The shadow
+            // only has somewhere to land where the shape is inset from
+            // the quad -- makepad clips by default, so a material control
+            // buys its overhang out of `border_inset` rather than by
+            // growing its geometry -- and it fades out before the quad
+            // edge so it never ends on a straight line.
+            material_pixel: fn(fill: vec4, stroke: vec4) -> vec4 {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-
-                let mut fill_color = self.color
-                if self.color_2.x > -0.5 {
-                    let dither = Math.random_2d(self.pos.xy) * 0.04 * self.color_dither
-                    let dir = if self.gradient_fill_horizontal > 0.5 self.pos.x else self.pos.y
-                    fill_color = mix(self.color self.color_2 dir + dither)
-                }
-
-                let mut stroke_color = self.border_color
-                if self.border_color_2.x > -0.5 {
-                    let dither = Math.random_2d(self.pos.xy) * 0.04 * self.color_dither
-                    let dir = if self.gradient_border_horizontal > 0.5 self.pos.x else self.pos.y
-                    stroke_color = mix(self.border_color self.border_color_2 dir + dither)
-                }
-
                 sdf.box(
                     self.border_inset.x + self.border_size
                     self.border_inset.y + self.border_size
@@ -410,72 +407,108 @@ script_mod! {
                     self.rect_size.y - (self.border_inset.y + self.border_inset.w + self.border_size * 2.0)
                     max(1.0 self.border_radius)
                 )
-                // THE MATERIAL. Behind a uniform, so a stock theme pays one
-                // compare per draw call and draws exactly what it always did.
-                // A raised rounded view is `ReliefView`'s raised face read
-                // from the theme: the cast shadow, contact and lip go UNDER
-                // the face (the `sdf.clear` idiom of `RoundedShadowView`),
-                // and the face itself is lit by `Material.face`. The shadow
-                // only has somewhere to land where the shape is inset from
-                // the quad -- makepad clips by default, so a material control
-                // buys its overhang out of `border_inset` rather than by
-                // growing its geometry -- and it fades out before the quad
-                // edge so it never ends on a straight line.
-                if self.material > 0.5 {
-                    let p = self.pos * self.rect_size
-                    let px = 1.0 / max(self.draw_pass.dpi_factor, 0.5)
-                    let lower = vec2(self.border_inset.x + self.border_size, self.border_inset.y + self.border_size)
-                    let upper = vec2(self.rect_size.x - (self.border_inset.z + self.border_size), self.rect_size.y - (self.border_inset.w + self.border_size))
-                    let c = (lower + upper) * 0.5
-                    let h = max((upper - lower) * 0.5, vec2(0.5, 0.5))
-                    // `sdf.box` draws a corner of TWICE its argument, clamped.
-                    let r = min(2.0 * max(1.0, self.border_radius), min(h.x, h.y))
-                    let d = sdf.shape
-                    let e = 0.5
-                    var g = vec2(
-                        Material.sd_box(p + vec2(e, 0.0), c, h, r) - Material.sd_box(p - vec2(e, 0.0), c, h, r),
-                        Material.sd_box(p + vec2(0.0, e), c, h, r) - Material.sd_box(p - vec2(0.0, e), c, h, r)
-                    )
-                    if length(g) > 0.00001 {
-                        g = normalize(g)
-                    } else {
-                        g = vec2(0.0, 1.0)
-                    }
-                    let raise = self.material_relief.z
-                    let off = Material.cast_offset(raise, self.material_light)
-                    let margin = min(min(self.border_inset.x, self.border_inset.y), min(self.border_inset.z, self.border_inset.w)) + self.border_size
-                    // A shadow wider than the margin it falls into would only
-                    // be cut off: its blur is held to what the margin can spend.
-                    let sh = vec4(self.material_shadow.x, Material.blur_fit(self.material_shadow.y, margin, length(off)), self.material_shadow.z, self.material_shadow.w)
-                    var under = Material.cast(
-                        d,
-                        Material.sd_box(p - off, c, h, r),
-                        Material.sd_box(p + off, c, h, r),
-                        g, px, raise, raise,
-                        self.material_light, sh, self.material_inner.z,
-                        self.material_shadow_ink.rgb, self.material_light_ink.rgb
-                    )
-                    let qc = self.rect_size * 0.5
-                    let edge = -Material.sd_box(p, qc, qc, min(r + margin, min(qc.x, qc.y)))
-                    under = under * Material.window(edge, margin)
-                    // `clear` premultiplies what it is given.
-                    sdf.clear(vec4(under.rgb / max(under.a, 0.0001), under.a))
-                    // Tier 1 is the relief alone: no rim, gloss or specular.
-                    let t2 = step(1.5, self.material)
-                    let fin = vec4(self.material_finish.x, self.material_finish.y * t2, self.material_finish.z * t2, self.material_finish.w)
-                    let rel = vec4(self.material_relief.x, self.material_relief.y, raise, self.material_relief.w * t2)
-                    let uv = (p - c) / (2.0 * h) + vec2(0.5, 0.5)
-                    fill_color = vec4(Material.face(
-                        fill_color.rgb, d, g, uv, raise, raise, 0.0, 0.0, 0.0,
-                        self.material_light, rel, fin, self.material_tune, self.material_inner.x,
-                        self.material_light_ink.rgb, self.material_shadow_ink.rgb, 1.0
-                    ), fill_color.a)
+                let mut fill_color = fill
+                let p = self.pos * self.rect_size
+                let px = 1.0 / max(self.draw_pass.dpi_factor, 0.5)
+                let lower = vec2(self.border_inset.x + self.border_size, self.border_inset.y + self.border_size)
+                let upper = vec2(self.rect_size.x - (self.border_inset.z + self.border_size), self.rect_size.y - (self.border_inset.w + self.border_size))
+                let c = (lower + upper) * 0.5
+                let h = max((upper - lower) * 0.5, vec2(0.5, 0.5))
+                // `sdf.box` draws a corner of TWICE its argument, clamped.
+                let r = min(2.0 * max(1.0, self.border_radius), min(h.x, h.y))
+                let d = sdf.shape
+                let e = 0.5
+                var g = vec2(
+                    Material.sd_box(p + vec2(e, 0.0), c, h, r) - Material.sd_box(p - vec2(e, 0.0), c, h, r),
+                    Material.sd_box(p + vec2(0.0, e), c, h, r) - Material.sd_box(p - vec2(0.0, e), c, h, r)
+                )
+                if length(g) > 0.00001 {
+                    g = normalize(g)
+                } else {
+                    g = vec2(0.0, 1.0)
                 }
+                let raise = self.material_relief.z
+                let off = Material.cast_offset(raise, self.material_light)
+                let margin = min(min(self.border_inset.x, self.border_inset.y), min(self.border_inset.z, self.border_inset.w)) + self.border_size
+                // A shadow wider than the margin it falls into would only
+                // be cut off: its blur is held to what the margin can spend.
+                let sh = vec4(self.material_shadow.x, Material.blur_fit(self.material_shadow.y, margin, length(off)), self.material_shadow.z, self.material_shadow.w)
+                var under = Material.cast(
+                    d,
+                    Material.sd_box(p - off, c, h, r),
+                    Material.sd_box(p + off, c, h, r),
+                    g, px, raise, raise,
+                    self.material_light, sh, self.material_inner.z,
+                    self.material_shadow_ink.rgb, self.material_light_ink.rgb
+                )
+                let qc = self.rect_size * 0.5
+                let edge = -Material.sd_box(p, qc, qc, min(r + margin, min(qc.x, qc.y)))
+                under = under * Material.window(edge, margin)
+                // `clear` premultiplies what it is given.
+                sdf.clear(vec4(under.rgb / max(under.a, 0.0001), under.a))
+                // Tier 1 is the relief alone: no rim, gloss or specular.
+                let t2 = step(1.5, self.material)
+                let fin = vec4(self.material_finish.x, self.material_finish.y * t2, self.material_finish.z * t2, self.material_finish.w)
+                let rel = vec4(self.material_relief.x, self.material_relief.y, raise, self.material_relief.w * t2)
+                let uv = (p - c) / (2.0 * h) + vec2(0.5, 0.5)
+                fill_color = vec4(Material.face(
+                    fill_color.rgb, d, g, uv, raise, raise, 0.0, 0.0, 0.0,
+                    self.material_light, rel, fin, self.material_tune, self.material_inner.x,
+                    self.material_light_ink.rgb, self.material_shadow_ink.rgb, 1.0
+                ), fill_color.a)
                 sdf.fill_keep(fill_color)
                 if self.border_size > 0.0 {
-                    sdf.stroke(stroke_color self.border_size)
+                    sdf.stroke(stroke self.border_size)
                 }
                 return sdf.result
+            }
+
+            // The rest of the view: gradients, the material, and the edge. `Sdf2d.box` filled and
+            // stroked, written out, since the path state of an Sdf2d costs more than the box.
+            edge_pixel: fn(p: vec2, dx: vec2, dy: vec2) -> vec4 {
+                let mut fill_color = self.color
+                let mut stroke_color = self.border_color
+                if max(self.color_2.x, self.border_color_2.x) > -0.5 {
+                    let dither = Math.random_2d(self.pos.xy) * 0.04 * self.color_dither
+                    if self.color_2.x > -0.5 {
+                        let dir = if self.gradient_fill_horizontal > 0.5 self.pos.x else self.pos.y
+                        fill_color = mix(self.color self.color_2 dir + dither)
+                    }
+                    if self.border_color_2.x > -0.5 {
+                        let dir = if self.gradient_border_horizontal > 0.5 self.pos.x else self.pos.y
+                        stroke_color = mix(self.border_color self.border_color_2 dir + dither)
+                    }
+                }
+                if self.material > 0.5 {
+                    return self.material_pixel(fill_color, stroke_color)
+                }
+                let aa = 1.0 / sqrt(dot(dx, dx) + dot(dy, dy))
+                let lower = self.border_inset.xy + self.border_size
+                let half = (self.rect_size - self.border_inset.zw - self.border_size - lower) * 0.5
+                let k = min(2.0 * max(1.0, self.border_radius), min(half.x, half.y))
+                let q = abs(p - lower - half) - half + k
+                let d = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0, 0.0))) - k
+                let face = vec4(fill_color.rgb * fill_color.a, fill_color.a) * clamp(-d * aa, 0.0, 1.0)
+                if self.border_size > 0.0 {
+                    let line = clamp((self.border_size - abs(d)) * aa, 0.0, 1.0)
+                    return vec4(stroke_color.rgb * stroke_color.a, stroke_color.a) * line + face * (1.0 - stroke_color.a * line)
+                }
+                return face
+            }
+
+            pixel: fn() {
+                // Most of what an app draws is the middle of one of these: past the corners,
+                // the border and a few points for the antialiasing, a plain colour is all there is.
+                // The derivatives come before the branch, where every pixel of a quad takes them.
+                let p = self.pos * self.rect_size
+                let dx = dFdx(p)
+                let dy = dFdy(p)
+                let inner = min(p - self.border_inset.xy, self.rect_size - self.border_inset.zw - p)
+                if self.material <= 0.5 && self.color_2.x <= -0.5
+                    && min(inner.x, inner.y) > 2.0 * (max(1.0, self.border_radius) + self.border_size) + 4.0 {
+                    return vec4(self.color.rgb * self.color.a, self.color.a)
+                }
+                return self.edge_pixel(p, dx, dy)
             }
         }
     }

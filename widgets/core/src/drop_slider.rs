@@ -621,10 +621,10 @@ mod tests {
         chip.handle_event(&mut cx, &mv(panel.pos.x + panel.size.x - 5.0), &mut Scope::empty());
         assert!(chip.value() != before, "the scrub did not move the value; the test proves nothing");
         // The host takes the mouse press itself away.
-        cx.fingers.cancel_digit(live_id!(mouse).into());
+        cx.fingers.cancel_digit(id!(mouse).into());
         chip.handle_event(&mut cx, &Event::FingerCancel(crate::event::FingerCancelEvent {
             window_id: WindowId(1, 1),
-            digit_id: live_id!(mouse).into(),
+            digit_id: id!(mouse).into(),
             device: DigitDevice::Mouse { button: MouseButton::PRIMARY },
             abs: dvec2(panel.pos.x, panel.pos.y),
             time: 0.2,

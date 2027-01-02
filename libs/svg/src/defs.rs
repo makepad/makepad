@@ -92,16 +92,20 @@ pub struct SvgView {
     pub preserve_aspect_ratio: Option<PreserveAspectRatio>,
 }
 
+/// Resources by `id`. The hasher is seeded per process, unlike FxHash, so a hostile document can't
+/// name ids that all collide.
+pub type SvgIdMap<T> = HashMap<String, T, foldhash::fast::RandomState>;
+
 #[derive(Clone, Debug, Default)]
 pub struct SvgDefs {
-    pub gradients: HashMap<String, SvgGradient>,
-    pub symbols: HashMap<String, SvgSymbol>,
-    pub filters: HashMap<String, SvgFilter>,
-    pub filter_defs: HashMap<String, SvgFilterDef>,
-    pub clip_paths: HashMap<String, SvgClipPath>,
-    pub masks: HashMap<String, SvgMaskDef>,
-    pub patterns: HashMap<String, SvgPattern>,
-    pub nodes_by_id: HashMap<String, SvgDefNode>,
+    pub gradients: SvgIdMap<SvgGradient>,
+    pub symbols: SvgIdMap<SvgSymbol>,
+    pub filters: SvgIdMap<SvgFilter>,
+    pub filter_defs: SvgIdMap<SvgFilterDef>,
+    pub clip_paths: SvgIdMap<SvgClipPath>,
+    pub masks: SvgIdMap<SvgMaskDef>,
+    pub patterns: SvgIdMap<SvgPattern>,
+    pub nodes_by_id: SvgIdMap<SvgDefNode>,
 }
 
 impl SvgDefs {

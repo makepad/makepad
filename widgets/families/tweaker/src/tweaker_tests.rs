@@ -609,39 +609,39 @@
             // The Theme tab's head, down to the toggle beside the picker:
             // a row that evaluates but resolves to nothing is the same
             // broken panel as one that does not evaluate.
-            let head = sidebar.child(live_id!(theme_head));
+            let head = sidebar.child(id!(theme_head));
             assert!(!head.is_empty(), "the Theme tab has no head");
-            let row = head.child(live_id!(theme_pick_row));
+            let row = head.child(id!(theme_pick_row));
             assert!(!row.is_empty(), "the picker has no row");
-            for id in [live_id!(theme_pick), live_id!(eq_fold)] {
+            for id in [id!(theme_pick), id!(eq_fold)] {
                 assert!(!row.child(id).is_empty(), "the picker row is missing a control");
             }
             // The mix section under it, built although it is folded: a
             // section that only comes into existence once somebody opens it
             // is a section nobody can open.
-            let body = head.child(live_id!(eq_body));
+            let body = head.child(id!(eq_body));
             assert!(!body.is_empty(), "the mix section did not build");
             for id in [
-                live_id!(eq_appearance_row),
-                live_id!(eq_rows),
-                live_id!(eq_read),
+                id!(eq_appearance_row),
+                id!(eq_rows),
+                id!(eq_read),
             ] {
                 assert!(!body.child(id).is_empty(), "the mix section is missing a part");
             }
-            let rows = body.child(live_id!(eq_rows));
+            let rows = body.child(id!(eq_rows));
             for id in EQ_ROW_IDS {
                 let row = rows.child(id);
                 assert!(!row.is_empty(), "the mix is missing a weight row");
                 assert!(
-                    !row.child(live_id!(eq_weight)).is_empty(),
+                    !row.child(id!(eq_weight)).is_empty(),
                     "a weight row has no slider in it"
                 );
             }
             // The filter field the panel is filtered with, while we are here.
             let input = sidebar
-                .child(live_id!(filter_row))
-                .child(live_id!(search))
-                .child(live_id!(input));
+                .child(id!(filter_row))
+                .child(id!(search))
+                .child(id!(input));
             assert!(!input.is_empty(), "the filter row has no field");
         }
     }
@@ -2583,15 +2583,15 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         assert!(!head.is_empty(), "the Theme tab has no head");
         // At its address and at no other: the sidebar wiring, the tooltip
         // table and this all name the same path, and a toggle still hanging
         // off the head would mean one of them had not moved.
-        let fold = head.child(live_id!(theme_pick_row)).child(live_id!(eq_fold));
+        let fold = head.child(id!(theme_pick_row)).child(id!(eq_fold));
         assert!(!fold.is_empty(), "the mix toggle is not beside the picker");
         assert!(
-            head.child(live_id!(eq_fold)).is_empty(),
+            head.child(id!(eq_fold)).is_empty(),
             "the toggle is still a child of the head as well"
         );
         // The head is hidden until the Theme tab is the one on show, and
@@ -2624,11 +2624,11 @@ line two");
         open_the_mix_on(&mut cx, &mut panel, crate::desktop_style::DesktopStyle::Omarchy);
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         head.set_visible(&mut cx, true);
         draw_the_theme_head(&mut cx, &mut panel, &head);
-        let row = head.child(live_id!(eq_body)).child(live_id!(eq_appearance_row));
-        let surprise = row.child(live_id!(eq_random));
+        let row = head.child(id!(eq_body)).child(id!(eq_appearance_row));
+        let surprise = row.child(id!(eq_random));
         assert!(!surprise.is_empty(), "the surprise is not on the appearance row");
 
         let seed = panel.eq_seed;
@@ -3364,9 +3364,9 @@ line two");
 
         // And every one of the four parks its own, through the draw.
         let head = the_builder_drawn(&mut cx, &mut panel);
-        let row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
+        let row = head.child(id!(tb_body)).child(id!(tb_seed_row));
         for (which, id) in TB_COLOR_IDS.iter().enumerate() {
-            let control = row.child(*id).child(live_id!(tb_color));
+            let control = row.child(*id).child(id!(tb_color));
             control.borrow_mut::<FabColorPick>().expect("a colour control").open_popover(&mut cx);
             panel.tb_color_opened = Some(which);
             // Twice: the popover measures itself as it is drawn, and the
@@ -3393,8 +3393,8 @@ line two");
         let widget = bare_panel(&mut cx);
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = the_builder_drawn(&mut cx, &mut panel);
-        let row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
-        let control = |which: usize| row.child(TB_COLOR_IDS[which]).child(live_id!(tb_color));
+        let row = head.child(id!(tb_body)).child(id!(tb_seed_row));
+        let control = |which: usize| row.child(TB_COLOR_IDS[which]).child(id!(tb_color));
         let is_open = |which: usize| control(which).borrow::<FabColorPick>().expect("a colour control").is_open();
 
         a_press_down_on(&mut cx, &mut panel, &head, &control(0));
@@ -3439,8 +3439,8 @@ line two");
         let widget = bare_panel(&mut cx);
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = the_builder_drawn(&mut cx, &mut panel);
-        let row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
-        let control = |which: usize| row.child(TB_COLOR_IDS[which]).child(live_id!(tb_color));
+        let row = head.child(id!(tb_body)).child(id!(tb_seed_row));
+        let control = |which: usize| row.child(TB_COLOR_IDS[which]).child(id!(tb_color));
         let is_open = |which: usize| control(which).borrow::<FabColorPick>().expect("a colour control").is_open();
         let open = |cx: &mut Cx, panel: &mut Tweaker, which: usize| {
             control(which).borrow_mut::<FabColorPick>().expect("a colour control").open_popover(cx);
@@ -3492,10 +3492,10 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = the_builder_drawn(&mut cx, &mut panel);
         let control = head
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_seed_row))
+            .child(id!(tb_body))
+            .child(id!(tb_seed_row))
             .child(TB_COLOR_IDS[0])
-            .child(live_id!(tb_color));
+            .child(id!(tb_color));
         a_press_down_on(&mut cx, &mut panel, &head, &control);
         assert!(control.borrow::<FabColorPick>().expect("a colour control").is_open());
         // Twice, as the park test says: the head reads the popover's measure
@@ -3505,7 +3505,7 @@ line two");
         draw_the_theme_head(&mut cx, &mut panel, &head);
         panel.popups_start_over();
         assert!(panel.open_popup.is_some(), "the builder's popover was never parked");
-        let wheel = control.child(live_id!(wheel));
+        let wheel = control.child(id!(wheel));
         let face = wheel.area().rect(&cx);
         assert!(face.size.x > 100.0, "the popover's wheel never drew");
         let size = face.size.x.min(face.size.y);
@@ -3558,7 +3558,7 @@ line two");
         // The panel's chrome is its own palette, not the theme's, so the
         // install does not rebuild the sidebar the popover lives in.
         panel.ensure_sidebar(&mut cx);
-        let head_now = panel.sidebar.clone().expect("a sidebar").child(live_id!(theme_head));
+        let head_now = panel.sidebar.clone().expect("a sidebar").child(id!(theme_head));
         assert_eq!(head_now.widget_uid(), head.widget_uid(), "the install rebuilt the sidebar under the drag");
         draw_the_theme_head(&mut cx, &mut panel, &head);
         panel.popups_start_over();
@@ -3597,10 +3597,10 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = the_builder_drawn(&mut cx, &mut panel);
         let control = head
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_seed_row))
+            .child(id!(tb_body))
+            .child(id!(tb_seed_row))
             .child(TB_COLOR_IDS[0])
-            .child(live_id!(tb_color));
+            .child(id!(tb_color));
         a_press_down_on(&mut cx, &mut panel, &head, &control);
         draw_the_theme_head(&mut cx, &mut panel, &head);
         draw_the_theme_head(&mut cx, &mut panel, &head);
@@ -3636,7 +3636,7 @@ line two");
         let row = control
             .borrow::<FabColorPick>()
             .expect("a colour control")
-            .channel_row(live_id!(num_r));
+            .channel_row(id!(num_r));
         let on_the_number = row
             .borrow::<FabValueInput>()
             .expect("an R row")
@@ -3754,10 +3754,10 @@ line two");
                 self.down.unhandle(cx, &taken);
             }
             let square = head
-                .child(live_id!(tb_body))
-                .child(live_id!(tb_seed_row))
+                .child(id!(tb_body))
+                .child(id!(tb_seed_row))
                 .child(TB_COLOR_IDS[self.which])
-                .child(live_id!(tb_color))
+                .child(id!(tb_color))
                 .area();
             self.down.unhandle(cx, &square);
             cx.fingers.first_mouse_button = None;
@@ -3766,10 +3766,10 @@ line two");
 
     fn a_square_middle(cx: &Cx, head: &WidgetRef, which: usize) -> Vec2d {
         let square = head
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_seed_row))
+            .child(id!(tb_body))
+            .child(id!(tb_seed_row))
             .child(TB_COLOR_IDS[which])
-            .child(live_id!(tb_color))
+            .child(id!(tb_color))
             .area()
             .rect(cx);
         assert!(square.size.x > 0.0, "the {} colour was never drawn", TB_COLOR_NAMES[which]);
@@ -3818,7 +3818,7 @@ line two");
         let lit: Vec<bool> = TB_COLOR_IDS
             .iter()
             .map(|id| {
-                head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(*id).child(live_id!(tb_color))
+                head.child(id!(tb_body)).child(id!(tb_seed_row)).child(*id).child(id!(tb_color))
                     .borrow::<FabColorPick>().expect("a colour control").is_drop_target()
             })
             .collect();
@@ -3840,7 +3840,7 @@ line two");
         assert_eq!(panel.tb_builder.rebuilds(), rebuilt + 1, "the trade did not go in once");
         assert_eq!(panel.tb_builder.params().favourite, was[2], "the carousel is not grown from the new primary");
         assert_ne!(panel.tb_suggestions, offers, "a new primary left the carousel as it was");
-        let square = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(TB_COLOR_IDS[0]).child(live_id!(tb_color));
+        let square = head.child(id!(tb_body)).child(id!(tb_seed_row)).child(TB_COLOR_IDS[0]).child(id!(tb_color));
         assert!(!square.borrow::<FabColorPick>().expect("a colour control").is_open(), "the drop opened a popover");
     }
 
@@ -3888,7 +3888,7 @@ line two");
         let head = a_builder_with_a_palette_on(&mut cx, &mut panel);
         let was = panel.tb_builder.params().palette();
         let square = |which: usize| {
-            head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(TB_COLOR_IDS[which]).child(live_id!(tb_color))
+            head.child(id!(tb_body)).child(id!(tb_seed_row)).child(TB_COLOR_IDS[which]).child(id!(tb_color))
         };
         let is_open = |which: usize| square(which).borrow::<FabColorPick>().expect("a colour control").is_open();
 
@@ -3944,7 +3944,7 @@ line two");
         let head = a_builder_with_a_palette_on(&mut cx, &mut panel);
         let was = panel.tb_builder.params().palette();
         let square = |which: usize| {
-            head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(TB_COLOR_IDS[which]).child(live_id!(tb_color))
+            head.child(id!(tb_body)).child(id!(tb_seed_row)).child(TB_COLOR_IDS[which]).child(id!(tb_color))
         };
         let hand = Carry::down(&mut cx, &mut panel, &head, 0);
         hand.up(&mut cx, &mut panel, &head);
@@ -3969,7 +3969,7 @@ line two");
     }
 
     fn a_square_rect(cx: &Cx, head: &WidgetRef, which: usize) -> Rect {
-        head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(TB_COLOR_IDS[which]).child(live_id!(tb_color)).area().rect(cx)
+        head.child(id!(tb_body)).child(id!(tb_seed_row)).child(TB_COLOR_IDS[which]).child(id!(tb_color)).area().rect(cx)
     }
 
     fn the_four_squares(cx: &Cx, head: &WidgetRef) -> [Rect; 4] {
@@ -3999,7 +3999,7 @@ line two");
     fn what_the_row_shows(_cx: &Cx, head: &WidgetRef) -> (Vec<usize>, Vec<Rect>) {
         let picks: Vec<WidgetRef> = TB_COLOR_IDS
             .iter()
-            .map(|id| head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(*id).child(live_id!(tb_color)))
+            .map(|id| head.child(id!(tb_body)).child(id!(tb_seed_row)).child(*id).child(id!(tb_color)))
             .collect();
         let lit: Vec<usize> = (0..4).filter(|w| picks[*w].borrow::<FabColorPick>().unwrap().is_drop_target()).collect();
         let bars: Vec<Rect> = picks.iter().filter_map(|p| p.borrow::<FabColorPick>().unwrap().insert_bar()).collect();
@@ -4113,8 +4113,8 @@ line two");
         let widget = bare_panel(&mut cx);
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = a_builder_with_a_palette_on(&mut cx, &mut panel);
-        let body = head.child(live_id!(tb_body));
-        let row = body.child(live_id!(tb_seed_row)).area().rect(&cx);
+        let body = head.child(id!(tb_body));
+        let row = body.child(id!(tb_seed_row)).area().rect(&cx);
         let squares = the_four_squares(&cx, &head);
         assert!(row.size.x > 0.0);
         // Equal widths, and between them they cover the row but for the gaps.
@@ -4131,8 +4131,8 @@ line two");
         let last = squares[3];
         assert!(last.pos.x + last.size.x >= row.pos.x + row.size.x - 2.0, "something still stands after the four");
         // And the die and the switch are up in the Colours row.
-        let count_row = body.child(live_id!(tb_count_row));
-        for id in [live_id!(tb_adjust), live_id!(tb_random)] {
+        let count_row = body.child(id!(tb_count_row));
+        for id in [id!(tb_adjust), id!(tb_random)] {
             assert!(count_row.child(id).area().rect(&cx).size.x > 0.0, "the Colours row is missing a control");
         }
     }
@@ -4148,7 +4148,7 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = a_builder_with_a_palette_on(&mut cx, &mut panel);
         let squares = the_four_squares(&cx, &head);
-        let row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).area().rect(&cx);
+        let row = head.child(id!(tb_body)).child(id!(tb_seed_row)).area().rect(&cx);
         let y = squares[0].pos.y + squares[0].size.y * 0.5;
 
         let mut hand = Carry::down(&mut cx, &mut panel, &head, 1);
@@ -4248,10 +4248,10 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         head.set_visible(&mut cx, true);
         draw_the_theme_head(&mut cx, &mut panel, &head);
-        let fold = head.child(live_id!(theme_pick_row)).child(live_id!(tb_fold));
+        let fold = head.child(id!(theme_pick_row)).child(id!(tb_fold));
         assert!(!fold.is_empty(), "the fold is not in the picker row");
 
         one_press_on(&mut cx, &mut panel, &head, &fold);
@@ -4259,20 +4259,20 @@ line two");
         assert!(panel.tb_builder.is_open(), "the section is open over a builder that is not");
         draw_the_theme_head(&mut cx, &mut panel, &head);
 
-        let body = head.child(live_id!(tb_body));
-        let seed_row = body.child(live_id!(tb_seed_row));
-        let rows = body.child(live_id!(tb_rows));
+        let body = head.child(id!(tb_body));
+        let seed_row = body.child(id!(tb_seed_row));
+        let rows = body.child(id!(tb_rows));
         let mut drawn: Vec<(&str, WidgetRef)> = vec![
-            ("tb_random", body.child(live_id!(tb_count_row)).child(live_id!(tb_random))),
-            ("tb_adjust", body.child(live_id!(tb_count_row)).child(live_id!(tb_adjust))),
-            ("tb_read", body.child(live_id!(tb_read))),
+            ("tb_random", body.child(id!(tb_count_row)).child(id!(tb_random))),
+            ("tb_adjust", body.child(id!(tb_count_row)).child(id!(tb_adjust))),
+            ("tb_read", body.child(id!(tb_read))),
         ];
         for which in BuildRow::ALL {
             drawn.push((which.label(), rows.child(which.line()).child(which.slot())));
         }
         for (which, id) in TB_COLOR_IDS.iter().enumerate() {
-            drawn.push((TB_COLOR_NAMES[which], seed_row.child(*id).child(live_id!(tb_color))));
-            drawn.push(("a colour's name", seed_row.child(*id).child(live_id!(tb_color_name))));
+            drawn.push((TB_COLOR_NAMES[which], seed_row.child(*id).child(id!(tb_color))));
+            drawn.push(("a colour's name", seed_row.child(*id).child(id!(tb_color_name))));
         }
         for (name, widget) in drawn {
             let rect = widget.area().rect(&mut cx);
@@ -4310,16 +4310,16 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         head.set_visible(&mut cx, true);
         panel.tb_open = true;
         cx.with_vm(|vm| panel.tb_builder.enter(vm));
         draw_the_theme_head(&mut cx, &mut panel, &head);
         let row = head
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_rows))
-            .child(live_id!(tb_saturation_row))
-            .child(live_id!(tb_saturation));
+            .child(id!(tb_body))
+            .child(id!(tb_rows))
+            .child(id!(tb_saturation_row))
+            .child(id!(tb_saturation));
 
         let before = panel.tb_builder.params().saturation;
         one_press_on(&mut cx, &mut panel, &head, &row);
@@ -4347,7 +4347,7 @@ line two");
         let widget = bare_panel(&mut cx);
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = the_builder_drawn(&mut cx, &mut panel);
-        let rows = head.child(live_id!(tb_body)).child(live_id!(tb_rows));
+        let rows = head.child(id!(tb_body)).child(id!(tb_rows));
         let names: Vec<String> = BuildRow::ALL
             .iter()
             .map(|which| rows.child(which.line()).child(which.slot()).as_fab_slider().borrow().expect("a slider row").label().to_string())
@@ -4442,7 +4442,7 @@ line two");
     fn the_builder_drawn(cx: &mut Cx, panel: &mut Tweaker) -> WidgetRef {
         panel.ensure_sidebar(cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         head.set_visible(cx, true);
         panel.toggle_theme_builder(cx);
         assert!(panel.tb_open, "the section never opened");
@@ -4462,16 +4462,16 @@ line two");
     /// The builder's carousel of palettes, as the panel addresses it, and the
     /// strip that holds it between its two arrows.
     fn the_strip(head: &WidgetRef) -> WidgetRef {
-        head.child(live_id!(tb_body)).child(live_id!(tb_strip))
+        head.child(id!(tb_body)).child(id!(tb_strip))
     }
 
     fn the_carousel(head: &WidgetRef) -> WidgetRef {
-        the_strip(head).child(live_id!(tb_carousel))
+        the_strip(head).child(id!(tb_carousel))
     }
 
     /// The arrow at one end of the row: back, or on.
     fn the_arrow(head: &WidgetRef, forward: bool) -> WidgetRef {
-        the_strip(head).child(if forward { live_id!(tb_strip_next) } else { live_id!(tb_strip_prev) })
+        the_strip(head).child(if forward { id!(tb_strip_next) } else { id!(tb_strip_prev) })
     }
 
     fn carousel_scroll(head: &WidgetRef) -> f64 {
@@ -4662,7 +4662,7 @@ line two");
         // Nothing under it but the settings: no line naming the palette or
         // counting the row, only the section's own spacing between the
         // carousel's floor and the first heading.
-        let rows = head.child(live_id!(tb_body)).child(live_id!(tb_rows)).area().rect(&mut cx);
+        let rows = head.child(id!(tb_body)).child(id!(tb_rows)).area().rect(&mut cx);
         let between = rows.pos.y - (row.pos.y + row.size.y);
         assert!(
             (0.0..=4.0).contains(&between),
@@ -4721,7 +4721,7 @@ line two");
         // Nor does the panel write the rows back from anywhere but the
         // settings: drawn again, every row still reads what it read.
         draw_the_theme_head(&mut cx, &mut panel, &head);
-        let rows = head.child(live_id!(tb_body)).child(live_id!(tb_rows));
+        let rows = head.child(id!(tb_body)).child(id!(tb_rows));
         for which in [BuildRow::TextContrast] {
             let reads = rows.child(which.line()).child(which.slot()).as_fab_slider().value();
             assert!(
@@ -4785,7 +4785,7 @@ line two");
     /// rows are inside `tb_rows` and the palette's is not: `lock_in` is what
     /// knows that.
     fn the_lock_face(head: &WidgetRef, which: BuildLock, locked: bool) -> WidgetRef {
-        which.lock_in(&head.child(live_id!(tb_body))).child(TB_LOCK_FACES[usize::from(locked)])
+        which.lock_in(&head.child(id!(tb_body))).child(TB_LOCK_FACES[usize::from(locked)])
     }
 
     /// THE SURF COLOUR IS THE PAGE. Choosing a palette puts its fourth
@@ -5221,10 +5221,10 @@ line two");
     /// from is the lie the swatch row used to tell.
     fn a_square_shows(head: &WidgetRef, which: usize) -> u32 {
         let pick = head
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_seed_row))
+            .child(id!(tb_body))
+            .child(id!(tb_seed_row))
             .child(TB_COLOR_IDS[which])
-            .child(live_id!(tb_color));
+            .child(id!(tb_color));
         let shown = pick.borrow::<FabColorPick>().expect("a colour control").rgba();
         packed_of(shown) | 0xFF
     }
@@ -5233,7 +5233,7 @@ line two");
     /// itself over the squares: the colours a lower count derives are not
     /// choices and have no square.
     fn a_square_is_shown(head: &WidgetRef, which: usize) -> bool {
-        head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(TB_COLOR_IDS[which]).visible()
+        head.child(id!(tb_body)).child(id!(tb_seed_row)).child(TB_COLOR_IDS[which]).visible()
     }
 
     /// THE DIE ROLLS HOW MANY COLOURS. Over a spread of seeds it draws all
@@ -5648,7 +5648,7 @@ line two");
         draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
         let head_rect = head.area().rect(&cx);
         let right = head_rect.pos.x + head_rect.size.x - 4.0 + 0.5;
-        let rows = head.child(live_id!(tb_body)).child(live_id!(tb_rows));
+        let rows = head.child(id!(tb_body)).child(id!(tb_rows));
         let mut lefts: Vec<f64> = Vec::new();
         for which in BuildLock::ALL {
             let button = the_lock_face(&head, which, false);
@@ -5673,7 +5673,7 @@ line two");
             assert!((icon.size.x - 10.0).abs() < 0.5, "{}'s padlock is {} points wide, not 10", which.label(), icon.size.x);
             // In front of the row's own control, and the whole row still
             // inside the sidebar.
-            let line = which.line_in(&head.child(live_id!(tb_body))).area().rect(&cx);
+            let line = which.line_in(&head.child(id!(tb_body))).area().rect(&cx);
             assert!(face.pos.x >= line.pos.x - 0.5, "{}'s lock stands outside its row", which.label());
             assert!(
                 line.pos.x + line.size.x <= right,
@@ -5683,17 +5683,17 @@ line two");
             let after = match which {
                 BuildLock::Row(one) => the_row(&head, one).area().rect(&cx),
                 BuildLock::TextColor => rows
-                    .child(live_id!(tb_text_color_row))
-                    .child(live_id!(tb_text_color_name))
+                    .child(id!(tb_text_color_row))
+                    .child(id!(tb_text_color_name))
                     .area()
                     .rect(&cx),
                 // The first square of the palette, which is the primary's
                 // and is shown at every count.
                 BuildLock::Palette => head
-                    .child(live_id!(tb_body))
-                    .child(live_id!(tb_seed_row))
+                    .child(id!(tb_body))
+                    .child(id!(tb_seed_row))
                     .child(TB_COLOR_IDS[0])
-                    .child(live_id!(tb_color))
+                    .child(id!(tb_color))
                     .area()
                     .rect(&cx),
             };
@@ -5711,8 +5711,8 @@ line two");
         // The picker's name still lines up with the sliders' names behind
         // the locks, which is what makes the Text group one column.
         let name = rows
-            .child(live_id!(tb_text_color_row))
-            .child(live_id!(tb_text_color_name))
+            .child(id!(tb_text_color_row))
+            .child(id!(tb_text_color_name))
             .area()
             .rect(&cx);
         // The picker's word stands inside the same name column the sliders
@@ -5740,7 +5740,7 @@ line two");
             the_builder_settles(&mut cx, &mut panel);
             draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
             draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
-            let seed_row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
+            let seed_row = head.child(id!(tb_body)).child(id!(tb_seed_row));
             let line = seed_row.area().rect(&cx);
             assert!(
                 line.pos.x + line.size.x <= right,
@@ -5749,7 +5749,7 @@ line two");
             let lock = the_lock_face(&head, BuildLock::Palette, false).area().rect(&cx);
             assert!(lock.size.x > 0.0, "the palette's lock drew nothing at {count} colour(s)");
             for slot in SeedSlot::ALL.iter().filter(|slot| slot.chosen_at(count)) {
-                let square = seed_row.child(TB_COLOR_IDS[slot.index()]).child(live_id!(tb_color)).area().rect(&cx);
+                let square = seed_row.child(TB_COLOR_IDS[slot.index()]).child(id!(tb_color)).area().rect(&cx);
                 assert!(square.size.x > 0.0, "a square drew nothing at {count} colour(s)");
                 assert!(
                     square.pos.x >= lock.pos.x + lock.size.x - 0.5,
@@ -6241,28 +6241,28 @@ line two");
         let width = DEFAULT_SIDEBAR_WIDTH - 8.0;
         draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
         draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
-        let body = head.child(live_id!(tb_body));
-        let count_row = body.child(live_id!(tb_count_row));
-        let seed_row = body.child(live_id!(tb_seed_row));
-        let die = count_row.child(live_id!(tb_random));
+        let body = head.child(id!(tb_body));
+        let count_row = body.child(id!(tb_count_row));
+        let seed_row = body.child(id!(tb_seed_row));
+        let die = count_row.child(id!(tb_random));
         let head_rect = head.area().rect(&cx);
         assert!((head_rect.size.x - width).abs() < 0.5, "the head is {} wide, not {width}", head_rect.size.x);
         let right = head_rect.pos.x + head_rect.size.x - 4.0 + 0.5;
 
         // The Colours row, left to right, nothing past the head's padding.
-        assert_eq!(count_row.child(live_id!(tb_count_name)).text(), "Colours");
-        assert_eq!(count_row.child(live_id!(tb_adjust_name)).text(), "Adjust");
-        assert_eq!(count_row.child(live_id!(tb_roll_name)).text(), "Roll");
+        assert_eq!(count_row.child(id!(tb_count_name)).text(), "Colours");
+        assert_eq!(count_row.child(id!(tb_adjust_name)).text(), "Adjust");
+        assert_eq!(count_row.child(id!(tb_roll_name)).text(), "Roll");
         let across: Vec<(&str, Rect)> = [
-            ("Colours", live_id!(tb_count_name)),
-            ("1", live_id!(tb_count_1)),
-            ("2", live_id!(tb_count_2)),
-            ("3", live_id!(tb_count_3)),
-            ("4", live_id!(tb_count_4)),
-            ("Adjust", live_id!(tb_adjust_name)),
-            ("the switch", live_id!(tb_adjust)),
-            ("Roll", live_id!(tb_roll_name)),
-            ("the die", live_id!(tb_random)),
+            ("Colours", id!(tb_count_name)),
+            ("1", id!(tb_count_1)),
+            ("2", id!(tb_count_2)),
+            ("3", id!(tb_count_3)),
+            ("4", id!(tb_count_4)),
+            ("Adjust", id!(tb_adjust_name)),
+            ("the switch", id!(tb_adjust)),
+            ("Roll", id!(tb_roll_name)),
+            ("the die", id!(tb_random)),
         ]
         .into_iter()
         .map(|(name, id)| (name, count_row.child(id).area().rect(&cx)))
@@ -6279,16 +6279,16 @@ line two");
         // The colours row under it: four headers over four squares, equal.
         let names: Vec<String> = TB_COLOR_IDS
             .iter()
-            .map(|id| seed_row.child(*id).child(live_id!(tb_color_name)).text())
+            .map(|id| seed_row.child(*id).child(id!(tb_color_name)).text())
             .collect();
         assert_eq!(names, ["Prim", "Sec", "Tert", "Surf"], "the headers are not the mockup's");
         let squares: Vec<Rect> = TB_COLOR_IDS
             .iter()
-            .map(|id| seed_row.child(*id).child(live_id!(tb_color)).area().rect(&cx))
+            .map(|id| seed_row.child(*id).child(id!(tb_color)).area().rect(&cx))
             .collect();
         let headers: Vec<Rect> = TB_COLOR_IDS
             .iter()
-            .map(|id| seed_row.child(*id).child(live_id!(tb_color_name)).area().rect(&cx))
+            .map(|id| seed_row.child(*id).child(id!(tb_color_name)).area().rect(&cx))
             .collect();
         for (at, (square, header)) in squares.iter().zip(headers.iter()).enumerate() {
             let name = &names[at];
@@ -6355,7 +6355,7 @@ line two");
         // And the four words are still the four words.
         let names: Vec<String> = TB_COLOR_IDS
             .iter()
-            .map(|id| head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(*id).child(live_id!(tb_color_name)).text())
+            .map(|id| head.child(id!(tb_body)).child(id!(tb_seed_row)).child(*id).child(id!(tb_color_name)).text())
             .collect();
         assert_eq!(names, TB_COLOR_NAMES);
     }
@@ -6363,10 +6363,10 @@ line two");
     /// Which of the four headers is drawn in the brighter grey, in slot
     /// order. A header a count hides answers `false`: it is not drawn at all.
     fn header_inks(cx: &Cx, head: &WidgetRef) -> [bool; 4] {
-        let row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
+        let row = head.child(id!(tb_body)).child(id!(tb_seed_row));
         let mut out = [false; 4];
         for (which, id) in TB_COLOR_IDS.iter().enumerate() {
-            let name = row.child(*id).child(live_id!(tb_color_name));
+            let name = row.child(*id).child(id!(tb_color_name));
             if name.area().rect(cx).size.y <= 0.0 {
                 continue;
             }
@@ -6381,10 +6381,10 @@ line two");
     /// its colour.
     fn a_square_touched(cx: &mut Cx, panel: &mut Tweaker, head: &WidgetRef, which: usize) {
         let uid = head
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_seed_row))
+            .child(id!(tb_body))
+            .child(id!(tb_seed_row))
             .child(TB_COLOR_IDS[which])
-            .child(live_id!(tb_color))
+            .child(id!(tb_color))
             .widget_uid();
         assert_eq!(panel.tb_color_uids[which], uid.0, "square {which} is routed by some other uid");
         let actions = cx.capture_actions(|cx| cx.widget_action(uid, FabColorPickAction::Opened));
@@ -6410,8 +6410,8 @@ line two");
     /// The colour a square is DRAWN in, off the quad the last draw wrote and
     /// not off the settings that ought to have written it.
     fn a_square_drawn(head: &WidgetRef, which: usize) -> Vec4f {
-        let column = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row)).child(TB_COLOR_IDS[which]);
-        let control = column.child(live_id!(tb_color));
+        let column = head.child(id!(tb_body)).child(id!(tb_seed_row)).child(TB_COLOR_IDS[which]);
+        let control = column.child(id!(tb_color));
         let drawn = control.borrow::<FabColorPick>().expect("a colour square").drawn_swatch();
         drawn
     }
@@ -6642,7 +6642,7 @@ line two");
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let _store = a_store_of_its_own(&mut panel);
         let head = the_builder_drawn(&mut cx, &mut panel);
-        let theme = head.child(live_id!(theme_pick_row)).child(live_id!(theme_pick));
+        let theme = head.child(id!(theme_pick_row)).child(id!(theme_pick));
         let text = the_text_picker(&head);
         assert_ne!(theme.widget_uid(), text.widget_uid(), "the two pickers are one widget");
 
@@ -6673,7 +6673,7 @@ line two");
 
     /// The text colour picker, as the panel addresses it.
     fn the_text_picker(head: &WidgetRef) -> WidgetRef {
-        head.child(live_id!(tb_body)).child(live_id!(tb_rows)).child(live_id!(tb_text_color_row)).child(live_id!(tb_text_color))
+        head.child(id!(tb_body)).child(id!(tb_rows)).child(id!(tb_text_color_row)).child(id!(tb_text_color))
     }
 
     /// Entry `entry` chosen off the text colour picker, routed the way the
@@ -6835,11 +6835,11 @@ line two");
         let widget = bare_panel(&mut cx);
         let mut panel = widget.borrow_mut::<Tweaker>().expect("a Tweaker");
         let head = a_builder_with_a_palette_on(&mut cx, &mut panel);
-        let body = head.child(live_id!(tb_body));
-        let seed_row = body.child(live_id!(tb_seed_row));
-        let count_row = body.child(live_id!(tb_count_row));
+        let body = head.child(id!(tb_body));
+        let seed_row = body.child(id!(tb_seed_row));
+        let count_row = body.child(id!(tb_count_row));
         let row_rect = |cx: &Cx| seed_row.area().rect(cx);
-        let rows_rect = |cx: &Cx| body.child(live_id!(tb_rows)).area().rect(cx);
+        let rows_rect = |cx: &Cx| body.child(id!(tb_rows)).area().rect(cx);
         let shown_gap = rows_rect(&cx).pos.y - (row_rect(&cx).pos.y + row_rect(&cx).size.y);
         assert!(shown_gap > 80.0, "the carousel was not between the row and the settings to begin with: {shown_gap}");
 
@@ -6884,11 +6884,11 @@ line two");
 
         // Adjust and Roll stay exactly where they were, words and all, and
         // the die still rolls.
-        assert_eq!(count_row.child(live_id!(tb_adjust_name)).text(), TB_ADJUST_HEADER);
-        assert_eq!(count_row.child(live_id!(tb_roll_name)).text(), TB_ROLL_HEADER);
-        let die = count_row.child(live_id!(tb_random));
+        assert_eq!(count_row.child(id!(tb_adjust_name)).text(), TB_ADJUST_HEADER);
+        assert_eq!(count_row.child(id!(tb_roll_name)).text(), TB_ROLL_HEADER);
+        let die = count_row.child(id!(tb_random));
         assert!(die.area().rect(&cx).size.x > 0.0, "the die went with the carousel");
-        assert!(count_row.child(live_id!(tb_adjust)).area().rect(&cx).size.x > 0.0, "the switch went with the carousel");
+        assert!(count_row.child(id!(tb_adjust)).area().rect(&cx).size.x > 0.0, "the switch went with the carousel");
         let before = panel.tb_builder.params().palette()[0];
         one_press_on(&mut cx, &mut panel, &head, &die);
         the_palette_lands(&mut cx, &mut panel, 3.0);
@@ -7059,7 +7059,7 @@ line two");
         a_square_touched(&mut cx, &mut panel, &head, 2);
         assert_eq!(panel.tb_seed_slot, SeedSlot::Tertiary);
         let before = panel.tb_builder.params().palette();
-        let die = head.child(live_id!(tb_body)).child(live_id!(tb_count_row)).child(live_id!(tb_random));
+        let die = head.child(id!(tb_body)).child(id!(tb_count_row)).child(id!(tb_random));
         one_press_on(&mut cx, &mut panel, &head, &die);
         assert_ne!(panel.tb_builder.params().palette(), before, "the die rolled nothing");
         assert_eq!(panel.tb_seed_slot, SeedSlot::Primary, "the die left the seed on a square nobody touched");
@@ -7107,7 +7107,7 @@ line two");
         the_palette_lands(&mut cx, &mut panel, 5.0);
         draw_the_theme_head(&mut cx, &mut panel, &head);
         assert!(panel.tb_adjust, "the switch does not open on");
-        let switch = head.child(live_id!(tb_body)).child(live_id!(tb_count_row)).child(live_id!(tb_adjust));
+        let switch = head.child(id!(tb_body)).child(id!(tb_count_row)).child(id!(tb_adjust));
         assert!(switch.borrow::<CheckBox>().expect("a CheckBox").active(&cx), "the switch is drawn off");
         let pick = panel.tb_builder.params().palette()[0];
         assert_eq!(pick, known);
@@ -7162,7 +7162,7 @@ line two");
     /// The "Adjust" switch pressed, routed the way a checkbox's change
     /// arrives, under the uid the panel captured when it drew it.
     fn a_switch_pressed(cx: &mut Cx, panel: &mut Tweaker, head: &WidgetRef, on: bool) {
-        let uid = head.child(live_id!(tb_body)).child(live_id!(tb_count_row)).child(live_id!(tb_adjust)).widget_uid();
+        let uid = head.child(id!(tb_body)).child(id!(tb_count_row)).child(id!(tb_adjust)).widget_uid();
         assert_eq!(panel.tb_adjust_uid, uid.0, "the switch is routed by some other uid");
         let actions = cx.capture_actions(|cx| cx.widget_action(uid, CheckBoxAction::Change(on)));
         panel.handle_sidebar_actions(cx, &actions);
@@ -7307,11 +7307,11 @@ line two");
             "the gap beside a chip has a tooltip"
         );
         // The four controls show the four colours of the chip, exactly.
-        let row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
+        let row = head.child(id!(tb_body)).child(id!(tb_seed_row));
         for (which, id) in TB_COLOR_IDS.iter().enumerate() {
             let shown = row
                 .child(*id)
-                .child(live_id!(tb_color))
+                .child(id!(tb_color))
                 .borrow::<FabColorPick>()
                 .expect("a colour control")
                 .rgba();
@@ -7626,7 +7626,7 @@ line two");
 
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         assert!(!head.is_empty(), "the Theme tab has no head to draw the section into");
         {
             let pass = DrawPass::new(&mut cx);
@@ -7644,13 +7644,13 @@ line two");
             cx2d.end_pass(&pass);
         }
 
-        let rows = head.child(live_id!(eq_body)).child(live_id!(eq_rows));
+        let rows = head.child(id!(eq_body)).child(id!(eq_rows));
         // The READOUT, which is where a share that is not a row's own value
         // lives: a column rounded over the column is nobody's own number.
         // What each row HOLDS is asserted against the mix underneath it.
         let shown: Vec<f64> = EQ_ROW_IDS[..held.len()]
             .iter()
-            .map(|id| rows.child(*id).child(live_id!(eq_weight)).as_fab_slider().readout())
+            .map(|id| rows.child(*id).child(id!(eq_weight)).as_fab_slider().readout())
             .collect();
         for (index, value) in shown.iter().enumerate() {
             assert_eq!(
@@ -7665,7 +7665,7 @@ line two");
             );
             assert_eq!(
                 rows.child(EQ_ROW_IDS[index])
-                    .child(live_id!(eq_weight))
+                    .child(id!(eq_weight))
                     .as_fab_slider()
                     .value(),
                 held[index],
@@ -8020,7 +8020,7 @@ line two");
 
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         assert!(!head.is_empty(), "the Theme tab has no head to draw the section into");
         let draw_the_section = |cx: &mut Cx, panel: &mut Tweaker| -> Vec<f64> {
             let pass = DrawPass::new(cx);
@@ -8036,10 +8036,10 @@ line two");
             cx2d.end_pass_sized_turtle();
             draw_list.end(&mut cx2d);
             cx2d.end_pass(&pass);
-            let rows = head.child(live_id!(eq_body)).child(live_id!(eq_rows));
+            let rows = head.child(id!(eq_body)).child(id!(eq_rows));
             EQ_ROW_IDS[..held.len()]
                 .iter()
-                .map(|id| rows.child(*id).child(live_id!(eq_weight)).as_fab_slider().readout())
+                .map(|id| rows.child(*id).child(id!(eq_weight)).as_fab_slider().readout())
                 .collect()
         };
 
@@ -8138,7 +8138,7 @@ line two");
 
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         assert!(!head.is_empty(), "the Theme tab has no head to draw the section into");
         {
             let pass = DrawPass::new(&mut cx);
@@ -8156,10 +8156,10 @@ line two");
             cx2d.end_pass(&pass);
         }
 
-        let rows = head.child(live_id!(eq_body)).child(live_id!(eq_rows));
+        let rows = head.child(id!(eq_body)).child(id!(eq_rows));
         let shown: Vec<f64> = EQ_ROW_IDS[..held.len()]
             .iter()
-            .map(|id| rows.child(*id).child(live_id!(eq_weight)).as_fab_slider().readout())
+            .map(|id| rows.child(*id).child(id!(eq_weight)).as_fab_slider().readout())
             .collect();
         for (index, value) in shown.iter().enumerate() {
             assert_eq!(value.fract(), 0.0, "row {index} prints {value}");
@@ -8247,7 +8247,7 @@ line two");
 
         panel.ensure_sidebar(&mut cx);
         let sidebar = panel.sidebar.clone().expect("the panel built a sidebar");
-        let head = sidebar.child(live_id!(theme_head));
+        let head = sidebar.child(id!(theme_head));
         assert!(!head.is_empty(), "the Theme tab has no head to draw the section into");
         // The head is hidden until the Theme tab is the one on show, and the
         // sidebar is what normally shows it. Nothing here drives the tabs,
@@ -8273,8 +8273,8 @@ line two");
             cx2d.end_pass(&pass);
         };
         draw_the_section(&mut cx, &mut panel);
-        let rows = head.child(live_id!(eq_body)).child(live_id!(eq_rows));
-        let row = rows.child(EQ_ROW_IDS[top]).child(live_id!(eq_weight));
+        let rows = head.child(id!(eq_body)).child(id!(eq_rows));
+        let row = rows.child(EQ_ROW_IDS[top]).child(id!(eq_weight));
         let biggest = row.as_fab_slider();
         assert_eq!(
             biggest.value(),
@@ -8375,7 +8375,7 @@ line two");
             let column: f64 = (0..held.len())
                 .map(|index| {
                     rows.child(EQ_ROW_IDS[index])
-                        .child(live_id!(eq_weight))
+                        .child(id!(eq_weight))
                         .as_fab_slider()
                         .readout()
                 })
@@ -8515,7 +8515,7 @@ line two");
 
     /// The colour count's rung for `count`, as the panel addresses it.
     fn the_count_rung(head: &WidgetRef, count: usize) -> WidgetRef {
-        head.child(live_id!(tb_body)).child(live_id!(tb_count_row)).child(TB_COUNT_IDS[count - 1])
+        head.child(id!(tb_body)).child(id!(tb_count_row)).child(TB_COUNT_IDS[count - 1])
     }
 
     /// A press on the colour count's rung for `count`, and the head drawn
@@ -8528,7 +8528,7 @@ line two");
     }
 
     fn the_row(head: &WidgetRef, which: BuildRow) -> WidgetRef {
-        head.child(live_id!(tb_body)).child(live_id!(tb_rows)).child(which.line()).child(which.slot())
+        head.child(id!(tb_body)).child(id!(tb_rows)).child(which.line()).child(which.slot())
     }
 
     /// The count is a row of four rungs on a line of its own over the seed
@@ -8544,11 +8544,11 @@ line two");
         draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
         draw_the_theme_head_at(&mut cx, &mut panel, &head, width);
         assert_eq!(panel.tb_builder.params().color_count, 4);
-        let body = head.child(live_id!(tb_body));
-        let row = body.child(live_id!(tb_count_row)).area().rect(&cx);
-        let seeds = body.child(live_id!(tb_seed_row)).area().rect(&cx);
+        let body = head.child(id!(tb_body));
+        let row = body.child(id!(tb_count_row)).area().rect(&cx);
+        let seeds = body.child(id!(tb_seed_row)).area().rect(&cx);
         assert!(row.size.y > 0.0 && row.pos.y + row.size.y <= seeds.pos.y + 0.5, "the count is not over the seed row: {row:?} {seeds:?}");
-        assert_eq!(body.child(live_id!(tb_count_row)).child(live_id!(tb_count_name)).text(), "Colours");
+        assert_eq!(body.child(id!(tb_count_row)).child(id!(tb_count_name)).text(), "Colours");
         let mut right = row.pos.x;
         for count in COLOR_COUNTS {
             let rung = the_count_rung(&head, count);
@@ -8589,9 +8589,9 @@ line two");
         a_count_pressed(&mut cx, &mut panel, &head, 1, 2.0);
         let one = panel.tb_builder.params();
         assert_eq!(one.color_count, 1, "the rung did not set the count");
-        let seed_row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
+        let seed_row = head.child(id!(tb_body)).child(id!(tb_seed_row));
         for (which, id) in TB_COLOR_IDS.iter().enumerate() {
-            let square = seed_row.child(*id).child(live_id!(tb_color)).area().rect(&cx);
+            let square = seed_row.child(*id).child(id!(tb_color)).area().rect(&cx);
             assert_eq!(square.size.x > 0.0, which == 0, "square {which} at one colour: {square:?}");
             assert_eq!(panel.tb_color_uids[which] != 0, which == 0, "square {which} is routed at one colour");
         }
@@ -8752,8 +8752,8 @@ line two");
         let head = a_builder_with_a_palette_on(&mut cx, &mut panel);
         a_count_pressed(&mut cx, &mut panel, &head, 2, 1.0);
         let was = panel.tb_builder.params().chosen_palette();
-        let seed_row = head.child(live_id!(tb_body)).child(live_id!(tb_seed_row));
-        let square = |slot: usize| seed_row.child(TB_COLOR_IDS[slot]).child(live_id!(tb_color)).area().rect(&cx);
+        let seed_row = head.child(id!(tb_body)).child(id!(tb_seed_row));
+        let square = |slot: usize| seed_row.child(TB_COLOR_IDS[slot]).child(id!(tb_color)).area().rect(&cx);
         let (prim, surf) = (square(0), square(3));
         assert!(prim.size.x > 0.0 && surf.size.x > 0.0 && square(1).size.x == 0.0 && square(2).size.x == 0.0);
         // The two share the row the four had.

@@ -201,8 +201,8 @@ impl Widget for FoldHeader {
             // body permanently clamped and the pane's bottom row clipped under
             // its edge. Snapping a settled fold to its state's endpoint makes
             // any such frame heal itself on the next draw, whatever caused it.
-            if !self.animator.is_track_animating(live_id!(active))
-                && self.animator.groups.get(&live_id!(active)).is_some()
+            if !self.animator.is_track_animating(id!(active))
+                && self.animator.groups.get(&id!(active)).is_some()
             {
                 self.opened = if self.animator_in_state(cx, ids!(active.on)) {
                     1.0

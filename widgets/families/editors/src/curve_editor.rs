@@ -298,10 +298,10 @@ const DOT_HALF: f64 = 5.0;
 
 /// The toolbar's kind rungs, in the row's order, and the kind each sets.
 const KIND_RUNGS: [(LiveId, f64); 4] = [
-    (live_id!(smooth), SMOOTH),
-    (live_id!(corner), CORNER),
-    (live_id!(horizontal), HORIZONTAL),
-    (live_id!(point), POINT),
+    (id!(smooth), SMOOTH),
+    (id!(corner), CORNER),
+    (id!(horizontal), HORIZONTAL),
+    (id!(point), POINT),
 ];
 
 /// The canvas: its ground, its border and the unit grid. `unit` is the unit
@@ -1676,7 +1676,7 @@ mod tests {
                 e.sync_tools(&mut cx);
                 assert_eq!(toolbar(&cx, &e), (None, false, false));
                 // What a rebuild leaves: every control standing live.
-                for id in [live_id!(smooth), live_id!(corner), live_id!(horizontal), live_id!(point), live_id!(delete)] {
+                for id in [id!(smooth), id!(corner), id!(horizontal), id!(point), id!(delete)] {
                     e.view.widget(&cx, &[id]).set_disabled(&mut cx, false);
                 }
                 e.view.button(&cx, ids!(delete)).set_enabled(&mut cx, true);

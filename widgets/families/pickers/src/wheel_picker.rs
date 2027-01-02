@@ -1258,7 +1258,7 @@ impl Widget for WheelPicker {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_selected) {
+        if method == id!(set_selected) {
             if let Some(args_obj) = args.as_object() {
                 let column = vm.vec_value_trap(args_obj, 0).as_f64();
                 let index = vm.vec_value_trap(args_obj, 1).as_f64();
@@ -1270,7 +1270,7 @@ impl Widget for WheelPicker {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(selected) {
+        if method == id!(selected) {
             let mut column = 0.0;
             if let Some(args_obj) = args.as_object() {
                 if let Some(value) = vm.vec_value_trap(args_obj, 0).as_f64() {

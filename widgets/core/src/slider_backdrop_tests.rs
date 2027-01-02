@@ -79,7 +79,7 @@
         let (offset, _) = slider
             .draw_bg
             .draw_vars
-            .uniform_range(cx, live_id!(backdrop_layer))
+            .uniform_range(cx, id!(backdrop_layer))
             .expect("the material declares backdrop_layer");
         (inst.draw_list_id, call.dyn_uniforms[offset])
     }

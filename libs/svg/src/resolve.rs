@@ -77,16 +77,23 @@ impl SvgBudget {
 }
 
 /// Memoization cache eliminating O(2^D) recomputation on nested `transform-box: fill-box/stroke-box`.
+/// A node is known by its address, so a cache serves only nodes that all live as long as it does:
+/// clear it, or take another, for an instantiated `<use>` subtree.
 #[derive(Clone, Debug, Default)]
 pub struct BboxCache {
-    local: HashMap<usize, Option<[f32; 4]>>,
-    stroke: HashMap<usize, Option<[f32; 4]>>,
+    nodes: HashMap<usize, NodeBoxes, foldhash::fast::RandomState>,
+}
+
+/// A node's boxes once worked out (`Some(None)`: it has none).
+#[derive(Clone, Debug, Default)]
+struct NodeBoxes {
+    local: Option<Option<[f32; 4]>>,
+    stroke: Option<Option<[f32; 4]>>,
 }
 
 impl BboxCache {
     pub fn clear(&mut self) {
-        self.local.clear();
-        self.stroke.clear();
+        self.nodes.clear();
     }
 }
 
@@ -282,7 +289,7 @@ pub fn node_local_bbox(
     cache: &mut BboxCache,
 ) -> Option<[f32; 4]> {
     let key = (node as *const SvgSceneNode) as usize;
-    if let Some(&cached) = cache.local.get(&key) {
+    if let Some(cached) = cache.nodes.get(&key).and_then(|b| b.local) {
         return cached;
     }
     if !budget.enter_node() {
@@ -362,7 +369,7 @@ pub fn node_local_bbox(
             acc
         }
     };
-    cache.local.insert(key, res);
+    cache.nodes.entry(key).or_default().local = Some(res);
     res
 }
 
@@ -375,7 +382,7 @@ pub fn node_stroke_bbox(
     cache: &mut BboxCache,
 ) -> Option<[f32; 4]> {
     let key = (node as *const SvgSceneNode) as usize;
-    if let Some(&cached) = cache.stroke.get(&key) {
+    if let Some(cached) = cache.nodes.get(&key).and_then(|b| b.stroke) {
         return cached;
     }
     let res = if let SvgSceneKind::Group(children) = &node.kind {
@@ -398,7 +405,7 @@ pub fn node_stroke_bbox(
             [b[0] - hw, b[1] - hw, b[2] + hw, b[3] + hw]
         })
     };
-    cache.stroke.insert(key, res);
+    cache.nodes.entry(key).or_default().stroke = Some(res);
     res
 }
 
@@ -411,6 +418,8 @@ pub fn document_bounds(doc: &SvgDocument, base_xf: &Transform2d) -> Option<(f32,
         let basis = doc.viewbox.map_or_else(|| doc.logical_size(), |v| (v.width, v.height));
         let mut cache = BboxCache::default();
         walk_expanded_scene(doc, &doc.nodes, base_xf, basis, &mut budget, &mut |node, xf| {
+            // the walk frees each `<use>`'s instance, and the next one may take its address
+            cache.clear();
             let mut local_budget = SvgBudget { max_nodes: 256, ..SvgBudget::default() };
             if let Some(b) = node_local_bbox(doc, node, basis, &mut local_budget, &mut cache) {
                 let tr = transform_bbox_4(b, xf);

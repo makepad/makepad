@@ -623,19 +623,19 @@
             layer.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
         };
         let timer = layer.timer;
-        root.tip(&cx, ids!(call_tip)).set_text("pending");
+        root.tip(&cx, ids!(call_tip)).set_text(&mut cx, "pending");
         update(&mut cx, &mut root, &mut target, &mut layer);
         assert!(layer.timer.0 == timer.0 && layer.pending.as_ref().is_some_and(|t| t.text == "pending"),
             "updating the pending owner's words keeps its original dwell");
         layer.show_pending(&mut cx);
-        root.tip(&cx, ids!(call_tip)).set_text("shown");
+        root.tip(&cx, ids!(call_tip)).set_text(&mut cx, "shown");
         update(&mut cx, &mut root, &mut target, &mut layer);
         assert!(layer.showing.as_ref().is_some_and(|t| t.text == "shown"), "the visible tip follows its text on the next draw without a focus or pointer move");
-        root.tip(&cx, ids!(mute_tip)).set_text("away");
+        root.tip(&cx, ids!(mute_tip)).set_text(&mut cx, "away");
         update(&mut cx, &mut root, &mut target, &mut layer);
         assert!(layer.showing.as_ref().is_some_and(|t| t.text == "shown"), "changing a tip that is neither hovered nor focused leaves the visible tip alone");
-        root.tip(&cx, ids!(call_tip)).set_text("call");
-        root.tip(&cx, ids!(mute_tip)).set_text("mute");
+        root.tip(&cx, ids!(call_tip)).set_text(&mut cx, "call");
+        root.tip(&cx, ids!(mute_tip)).set_text(&mut cx, "mute");
         let e = down(&cx, &root, 0);
         assert_eq!(hover_outs(&mut cx, &mut root, &e), 1, "the pressed control's tip reports itself down");
         assert_eq!(deliver(&mut cx, &mut root, &mut layer, &e), None, "a press drops the tip");
@@ -925,7 +925,7 @@
             assert!(first_tip.borrow().unwrap().pressed, "the tip missed its button's accessibility press");
             assert_eq!(held(&layer), None, "the layer held a tip after the accessibility press");
 
-            first_tip.set_text("");
+            first_tip.set_text(&mut cx, "");
             let actions = settle_focus_actions(&mut cx, &mut root, &mut layer);
             assert!(cx.has_key_focus(first.area()), "the accessibility press did not focus the first button");
             assert!(tip_reports(&actions).is_empty(), "press-driven focus emitted an empty tip action");
@@ -946,7 +946,7 @@
             assert_eq!(held(&layer).as_deref(), Some("second"), "the layer lost the newly focused button's tip");
             assert!(!first_tip.borrow().unwrap().pressed, "focus leaving the empty tip stranded the accessibility press");
 
-            first_tip.set_text("first");
+            first_tip.set_text(&mut cx, "first");
             let draw_actions = cx.capture_actions(|cx| target.draw(cx, &mut root));
             assert!(tip_reports(&draw_actions).is_empty(), "restoring text after the accessibility press emitted a draw-time tip action");
             assert_eq!(focus(&mut cx, &mut root, &mut layer, first.area()).as_deref(), Some("first"),
@@ -971,7 +971,7 @@
             assert!(!first_tip.borrow().unwrap().focused, "mouse-driven focus suppressed by press must not record focused");
             assert!(first_tip.borrow().unwrap().pressed, "settling mouse-driven focus cleared its press");
 
-            first_tip.set_text("");
+            first_tip.set_text(&mut cx, "");
             deliver(&mut cx, &mut root, &mut layer, &mouse_move(away));
             assert!(!first_tip.borrow().unwrap().spent, "the hover stayed spent after the pointer left the empty tip");
             assert!(first_tip.borrow().unwrap().pressed, "the pointer leaving cleared the press before focus left");
@@ -980,7 +980,7 @@
             assert!(tip_reports(&actions).is_empty(), "losing focus while empty emitted another tip action");
             assert!(!first_tip.borrow().unwrap().pressed, "focus leaving the empty tip stranded the mouse press");
 
-            first_tip.set_text("first");
+            first_tip.set_text(&mut cx, "first");
             let draw_actions = cx.capture_actions(|cx| target.draw(cx, &mut root));
             assert!(tip_reports(&draw_actions).is_empty(), "restoring text after the mouse press emitted a draw-time tip action");
             assert_eq!(focus(&mut cx, &mut root, &mut layer, first.area()).as_deref(), Some("first"),
@@ -1053,14 +1053,14 @@
             assert!(!a_tip.borrow().unwrap().pressed, "#3: Shift should clear the press");
             assert!(!a_tip.borrow().unwrap().focused, "#3: Shift recorded previously suppressed focus");
             assert_eq!(held(&layer), None, "#3: Shift raised a suppressed tip");
-            a_tip.set_text("alpha updated");
+            a_tip.set_text(&mut cx, "alpha updated");
             let draw_actions = cx.capture_actions(|cx| target.draw(cx, &mut root));
             assert!(tip_reports(&draw_actions).is_empty(), "#3: updating a suppressed tip emitted a draw-time action");
             assert_eq!(held(&layer), None, "#3: the layer held alpha after the draw");
             cx.set_key_focus(Area::Empty);
             let actions = settle_focus_actions(&mut cx, &mut root, &mut layer);
             assert!(tip_reports(&actions).is_empty(), "#3: losing suppressed focus emitted an unmatched tip action");
-            a_tip.set_text("alpha");
+            a_tip.set_text(&mut cx, "alpha");
 
             // #4: return by keyboard with the pointer still resting on the button.
             assert_eq!(deliver(&mut cx, &mut root, &mut layer, &mouse_move(over_a)).as_deref(), Some("alpha"),
@@ -1085,7 +1085,7 @@
             assert!(a_tip.borrow().unwrap().spent, "#4: returning by keyboard should preserve spent hover");
             layer.show_pending(&mut cx);
             assert_eq!(layer.showing.as_ref().map(|t| t.text.as_str()), Some("alpha"), "#4: the layer should show alpha before refresh");
-            a_tip.set_text("alpha live");
+            a_tip.set_text(&mut cx, "alpha live");
             let draw_actions = cx.capture_actions(|cx| target.draw(cx, &mut root));
             let draw_reports = tip_reports(&draw_actions);
             layer.handle_event(&mut cx, &Event::Actions(draw_actions), &mut Scope::empty());
@@ -1308,9 +1308,9 @@
             deliver(&mut cx, &mut root, &mut layer, &mouse_down(over_b, MouseButton::SECONDARY));
             assert!(b_tip.borrow().unwrap().pressed, "#1c: beta missed the secondary press");
             assert_eq!(b_tip.borrow().unwrap().finger, None, "#1c: beta recorded a touch finger for the mouse");
-            cx.fingers.cancel_digit(live_id!(mouse).into());
+            cx.fingers.cancel_digit(id!(mouse).into());
             let mouse_cancel = Event::FingerCancel(FingerCancelEvent {
-                window_id, digit_id: live_id!(mouse).into(), device: DigitDevice::Mouse { button: MouseButton::SECONDARY },
+                window_id, digit_id: id!(mouse).into(), device: DigitDevice::Mouse { button: MouseButton::SECONDARY },
                 abs: over_b, time: 0.6, modifiers: KeyModifiers::default(),
             });
             deliver(&mut cx, &mut root, &mut layer, &mouse_cancel);
@@ -1323,7 +1323,7 @@
             let raised = deliver(&mut cx, &mut root, &mut layer, &long_press(2, over_a));
             assert_eq!(raised.as_deref(), Some("alpha"), "#1d: long press missed alpha before the text emptied");
             assert!(a_tip.borrow().unwrap().long_pressed, "#1d: alpha missed the long press before the text emptied");
-            a_tip.set_text("");
+            a_tip.set_text(&mut cx, "");
             let stop = touch(2, TouchState::Stop, away);
             let actions = deliver_actions(&mut cx, &mut root, &mut layer, &stop);
             end_touch(&mut cx, &stop);
@@ -1332,7 +1332,7 @@
             assert_eq!(a_tip.borrow().unwrap().finger, None, "#1d: the emptied tip kept the finger");
             assert!(!a_tip.borrow().unwrap().long_pressed, "#1d: the emptied tip kept the long press");
             assert!(!a_tip.borrow().unwrap().pressed, "#1d: the emptied tip kept the press");
-            a_tip.set_text("alpha");
+            a_tip.set_text(&mut cx, "alpha");
 
             // #5a: hiding an empty tip with a finger down clears the finger silently.
             deliver(&mut cx, &mut root, &mut layer, &touch(3, TouchState::Start, over_empty));

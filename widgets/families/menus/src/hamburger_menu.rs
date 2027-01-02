@@ -767,7 +767,7 @@ impl HamburgerMenu {
     /// The row, the drawer's list and the drop panel's list.
     fn lists(&self, cx: &Cx) -> [WidgetRef; 3] {
         [
-            self.part(live_id!(inline_nav)),
+            self.part(id!(inline_nav)),
             self.widget(cx, ids!(drawer_nav)),
             self.widget(cx, ids!(drop_nav)),
         ]
@@ -895,8 +895,8 @@ impl HamburgerMenu {
         }
         self.ensure_seeded(cx);
         match self.surface {
-            HamburgerSurface::Drawer => self.part(live_id!(drawer)).as_dialog().open(cx),
-            HamburgerSurface::Drop => self.part(live_id!(burger_pop)).as_popover().open(cx),
+            HamburgerSurface::Drawer => self.part(id!(drawer)).as_dialog().open(cx),
+            HamburgerSurface::Drop => self.part(id!(burger_pop)).as_popover().open(cx),
         }
         self.follow_surfaces_from(cx, from_burger);
     }
@@ -918,7 +918,7 @@ impl HamburgerMenu {
         let open = self.open_surface;
         match open {
             Some(HamburgerSurface::Drawer) => {
-                let drawer = self.part(live_id!(drawer)).as_dialog();
+                let drawer = self.part(id!(drawer)).as_dialog();
                 // Asked only when open: a drawer's close hands the keyboard
                 // back to where it was when it opened, and doing that for a
                 // drawer already shut takes it from wherever it is now.
@@ -926,7 +926,7 @@ impl HamburgerMenu {
                     drawer.close(cx);
                 }
             }
-            Some(HamburgerSurface::Drop) => self.part(live_id!(burger_pop)).as_popover().close(cx),
+            Some(HamburgerSurface::Drop) => self.part(id!(burger_pop)).as_popover().close(cx),
             None => return,
         }
         self.mark_closed(cx, animate);
@@ -1005,8 +1005,8 @@ impl HamburgerMenu {
             self.travel_frame = cx.new_next_frame();
         }
         self.redraw(cx);
-        self.part(live_id!(drawer)).redraw(cx);
-        self.part(live_id!(burger_pop)).redraw(cx);
+        self.part(id!(drawer)).redraw(cx);
+        self.part(id!(burger_pop)).redraw(cx);
     }
 
     /// How far out the panel of `surface` stands at `now`: where its travel
@@ -1041,7 +1041,7 @@ impl HamburgerMenu {
         let extent = drawer_extent(side, self.drawer_size, pass);
         let rest = drawer_panel_rect(side, extent, pass, 1.0);
         let drawn = drawer_panel_rect(side, extent, pass, self.shown(HamburgerSurface::Drawer, now));
-        let drawer = self.part(live_id!(drawer));
+        let drawer = self.part(id!(drawer));
         if let Some(mut sheet) = drawer.widget(cx, ids!(drawer_sheet)).borrow_mut::<View>() {
             sheet.walk = walk_at(rest);
         }
@@ -1049,7 +1049,7 @@ impl HamburgerMenu {
             motion.set_transform(cx, rest_to_drawn(rest, drawn));
         }
 
-        let holder = self.part(live_id!(burger_pop)).as_popover().content();
+        let holder = self.part(id!(burger_pop)).as_popover().content();
         if let Some(mut holder) = holder.borrow_mut::<View>() {
             holder.walk.width = Size::Fixed(self.drop_width);
         }
@@ -1073,7 +1073,7 @@ impl HamburgerMenu {
     /// the holder's rect only shows where it went after that draw is over.
     /// A holder the popover did not draw last frame says nothing.
     fn measure_drop(&mut self, cx: &Cx) {
-        let pop = self.part(live_id!(burger_pop));
+        let pop = self.part(id!(burger_pop));
         let Some(popover) = pop.borrow::<Popover>() else {
             return;
         };
@@ -1123,14 +1123,14 @@ impl HamburgerMenu {
                     transform = rest_to_drawn(rest, drawer_panel_rect(side, extent, pass, v));
                     // Before the draw too, for the text: see `HamburgerMotion`.
                     leaving.set_view_transform_self_only(cx, &transform);
-                    let sheet = self.part(live_id!(drawer)).widget(cx, ids!(drawer_sheet));
+                    let sheet = self.part(id!(drawer)).widget(cx, ids!(drawer_sheet));
                     let _ = sheet.draw_walk(cx, scope, walk_at(rest));
                 }
                 HamburgerSurface::Drop => {
                     if let Some(rest) = self.drop_rest {
                         transform = rest_to_drawn(rest, self.drop_drawn(rest, v));
                         leaving.set_view_transform_self_only(cx, &transform);
-                        let holder = self.part(live_id!(burger_pop)).as_popover().content();
+                        let holder = self.part(id!(burger_pop)).as_popover().content();
                         let sheet = holder.widget(cx, ids!(drop_sheet));
                         let _ = sheet.draw_walk(cx, scope, walk_at(rest));
                     }
@@ -1179,8 +1179,8 @@ impl HamburgerMenu {
     }
 
     fn follow_surfaces_from(&mut self, cx: &mut Cx, from_burger: bool) {
-        let drawer_open = self.part(live_id!(drawer)).as_dialog().is_open();
-        let pop_open = self.part(live_id!(burger_pop)).as_popover().is_open();
+        let drawer_open = self.part(id!(drawer)).as_dialog().is_open();
+        let pop_open = self.part(id!(burger_pop)).as_popover().is_open();
         let open = self.open_surface;
         match open {
             Some(HamburgerSurface::Drawer) if !drawer_open => self.mark_closed(cx, self.animate()),
@@ -1315,11 +1315,11 @@ impl HamburgerMenu {
 
     /// Write the menu's properties into the parts that carry them.
     fn dress(&mut self, cx: &mut Cx) {
-        let pop = self.part(live_id!(burger_pop));
+        let pop = self.part(id!(burger_pop));
         if let Some(mut pop) = pop.borrow_mut::<Popover>() {
             pop.trigger = popover_trigger_for(self.surface);
         }
-        let drawer = self.part(live_id!(drawer));
+        let drawer = self.part(id!(drawer));
         if let Some(mut drawer) = drawer.borrow_mut::<Dialog>() {
             drawer.side = drawer_edge(self.drawer_side);
             drawer.size = self.drawer_size;
@@ -1379,7 +1379,7 @@ impl Widget for HamburgerMenu {
         // Hidden through its own flag rather than skipped: a popover begins
         // its overlay list on every draw, and a list that is not begun keeps
         // showing its last frame.
-        self.part(live_id!(burger_pop))
+        self.part(id!(burger_pop))
             .set_visible(cx.cx.cx, visible && collapsed);
         let children = self.view.children.clone();
         if visible {
@@ -1388,13 +1388,13 @@ impl Widget for HamburgerMenu {
         for (id, child) in children.iter() {
             // The row has no visible flag, so it is simply not drawn: it takes
             // no room, its areas go stale, and nothing can press it.
-            if *id == live_id!(inline_nav) && (collapsed || !visible) {
+            if *id == id!(inline_nav) && (collapsed || !visible) {
                 continue;
             }
             // The drawer and the popover draw on overlays of their own and
             // take no room here, so they are drawn even while hidden, to
             // clear what they last showed.
-            if !visible && *id != live_id!(drawer) && *id != live_id!(burger_pop) {
+            if !visible && *id != id!(drawer) && *id != id!(burger_pop) {
                 continue;
             }
             let _ = child.draw_all(cx, scope);
@@ -1405,8 +1405,8 @@ impl Widget for HamburgerMenu {
         self.draw_leaving(cx, scope, pass, now);
         // A panel its surface did not draw this time is not on screen.
         let motions = [
-            self.part(live_id!(drawer)).widget(cx, ids!(drawer_motion)),
-            self.part(live_id!(burger_pop)).as_popover().content().widget(cx, ids!(drop_motion)),
+            self.part(id!(drawer)).widget(cx, ids!(drawer_motion)),
+            self.part(id!(burger_pop)).as_popover().content().widget(cx, ids!(drop_motion)),
         ];
         for motion in motions {
             if let Some(mut motion) = motion.borrow_mut::<HamburgerMotion>() {
@@ -1457,9 +1457,9 @@ impl Widget for HamburgerMenu {
         // Last drawn first, as a view does: the drawer lies over everything,
         // so it must have a press before the button under its scrim does.
         for (id, child) in children.iter().rev() {
-            let shown = if *id == live_id!(inline_nav) {
+            let shown = if *id == id!(inline_nav) {
                 !collapsed
-            } else if *id == live_id!(burger_pop) {
+            } else if *id == id!(burger_pop) {
                 // A hidden popover still holds the rect its button had, and
                 // would open on a press where the button used to be.
                 collapsed || child.as_popover().is_open()
@@ -1871,11 +1871,11 @@ mod tests {
         for name in [ids!(burger), ids!(drawer_nav), ids!(drop_nav)] {
             assert!(!inner.widget(&cx, name).is_empty(), "no part {name:?}");
         }
-        for name in [live_id!(burger_pop), live_id!(inline_nav), live_id!(drawer)] {
+        for name in [id!(burger_pop), id!(inline_nav), id!(drawer)] {
             assert!(!inner.part(name).is_empty(), "no part {name:?}");
         }
-        assert!(inner.part(live_id!(drawer)).borrow::<Dialog>().is_some());
-        assert!(inner.part(live_id!(burger_pop)).borrow::<Popover>().is_some());
+        assert!(inner.part(id!(drawer)).borrow::<Dialog>().is_some());
+        assert!(inner.part(id!(burger_pop)).borrow::<Popover>().is_some());
         for list in inner.lists(&cx) {
             assert!(list.borrow::<NavList>().is_some(), "a list is not a NavList");
         }
@@ -1897,14 +1897,14 @@ mod tests {
             assert_eq!(children, vec![sheet], "the part that moves holds only the panel");
             assert!(!moving.view.layout.clip_x && !moving.view.layout.clip_y, "the part that moves clips the panel's shadow");
         };
-        let holder = inner.part(live_id!(drawer)).widget(&cx, ids!(content));
-        only_child(&holder, live_id!(drawer_motion), live_id!(drawer_sheet));
+        let holder = inner.part(id!(drawer)).widget(&cx, ids!(content));
+        only_child(&holder, id!(drawer_motion), id!(drawer_sheet));
         let sheet = holder.widget(&cx, ids!(drawer_sheet));
         for name in [ids!(title_label), ids!(close), ids!(body), ids!(drawer_nav)] {
             assert!(!sheet.widget(&cx, name).is_empty(), "the drawer's panel has no {name:?}");
         }
-        let holder = inner.part(live_id!(burger_pop)).as_popover().content();
-        only_child(&holder, live_id!(drop_motion), live_id!(drop_sheet));
+        let holder = inner.part(id!(burger_pop)).as_popover().content();
+        only_child(&holder, id!(drop_motion), id!(drop_sheet));
         let sheet = holder.widget(&cx, ids!(drop_sheet));
         assert!(!sheet.widget(&cx, ids!(drop_nav)).is_empty());
         let sheet = sheet.borrow::<View>().expect("the drop panel is a view");
@@ -1962,7 +1962,7 @@ mod tests {
         {
             let inner = root.borrow::<HamburgerMenu>().unwrap();
             assert!(!inner.is_collapsed());
-            let row = inner.part(live_id!(inline_nav)).area();
+            let row = inner.part(id!(inline_nav)).area();
             assert!(row.is_valid(&cx) && row.rect(&cx).size.x > 0.0, "the row is drawn");
             assert!(!inner.burger(&cx).area().is_valid(&cx), "the button is not");
             for list in inner.lists(&cx) {
@@ -1979,7 +1979,7 @@ mod tests {
         assert!(inner.is_collapsed());
         let burger = inner.burger(&cx).area();
         assert!(burger.is_valid(&cx) && burger.rect(&cx).size.x > 0.0, "the button is drawn");
-        assert!(!inner.part(live_id!(inline_nav)).area().is_valid(&cx), "the row is not");
+        assert!(!inner.part(id!(inline_nav)).area().is_valid(&cx), "the row is not");
         assert_eq!(semantic_value(&*inner, &cx).as_deref(), Some("collapsed"));
         });
     }
@@ -2032,17 +2032,17 @@ mod tests {
         assert_eq!(reports(&actions), vec![HamburgerAction::Opened]);
         {
             let inner = root.borrow::<HamburgerMenu>().unwrap();
-            assert!(inner.part(live_id!(drawer)).as_dialog().is_open());
+            assert!(inner.part(id!(drawer)).as_dialog().is_open());
             assert!(inner.burger(&cx).as_button().open(), "the bars are a cross");
             assert_eq!(semantic_value(&*inner, &cx).as_deref(), Some("collapsed open drawer"));
             // The drawer's own slide is cut to its floor: the menu moves the panel.
-            assert_eq!(inner.part(live_id!(drawer)).borrow::<Dialog>().unwrap().slide_secs, DRAWER_SLIDE_FLOOR_SECS);
+            assert_eq!(inner.part(id!(drawer)).borrow::<Dialog>().unwrap().slide_secs, DRAWER_SLIDE_FLOOR_SECS);
         }
         let actions = cx.capture_actions(|cx| menu.close(cx));
         assert_eq!(reports(&actions), vec![HamburgerAction::Closed]);
         {
             let inner = root.borrow::<HamburgerMenu>().unwrap();
-            assert!(!inner.part(live_id!(drawer)).as_dialog().is_open());
+            assert!(!inner.part(id!(drawer)).as_dialog().is_open());
             assert!(!inner.burger(&cx).as_button().open(), "the cross is bars again");
         }
         // A close with nothing out reports nothing.
@@ -2056,9 +2056,9 @@ mod tests {
         let actions = cx.capture_actions(|cx| menu.open(cx));
         assert_eq!(reports(&actions), vec![HamburgerAction::Opened]);
         let inner = root.borrow::<HamburgerMenu>().unwrap();
-        assert!(inner.part(live_id!(burger_pop)).as_popover().is_open());
+        assert!(inner.part(id!(burger_pop)).as_popover().is_open());
         assert_eq!(semantic_value(&*inner, &cx).as_deref(), Some("collapsed open drop"));
-        assert!(!inner.part(live_id!(drawer)).as_dialog().is_open(), "the drawer stayed shut");
+        assert!(!inner.part(id!(drawer)).as_dialog().is_open(), "the drawer stayed shut");
         });
     }
 
@@ -2089,7 +2089,7 @@ mod tests {
         assert!(reported.contains(&HamburgerAction::Closed), "{reported:?}");
         assert!(!menu.is_collapsed() && !menu.is_open());
         let inner = root.borrow::<HamburgerMenu>().unwrap();
-        assert!(!inner.part(live_id!(drawer)).as_dialog().is_open());
+        assert!(!inner.part(id!(drawer)).as_dialog().is_open());
         assert!(!inner.burger(&cx).as_button().open());
         });
     }
@@ -2258,7 +2258,7 @@ mod tests {
         assert_eq!(turn(&root), 1.0, "a cross");
 
         menu.close(&mut cx);
-        assert!(!root.borrow::<HamburgerMenu>().unwrap().part(live_id!(drawer)).as_dialog().is_open(), "the drawer let go at once");
+        assert!(!root.borrow::<HamburgerMenu>().unwrap().part(id!(drawer)).as_dialog().is_open(), "the drawer let go at once");
         travel_to(&mut cx, &root, 0.5);
         target.draw(&mut cx, &root, size);
         let v = 1.0 - exit.map(0.5);
@@ -2312,7 +2312,7 @@ mod tests {
             let inner = root.borrow::<HamburgerMenu>().unwrap();
             (inner.enter_ease, inner.exit_ease)
         };
-        let holder = root.borrow::<HamburgerMenu>().unwrap().part(live_id!(burger_pop)).as_popover().content();
+        let holder = root.borrow::<HamburgerMenu>().unwrap().part(id!(burger_pop)).as_popover().content();
         let sheet = holder.widget(&cx, ids!(drop_sheet));
 
         menu.open(&mut cx);
@@ -2340,7 +2340,7 @@ mod tests {
         assert_eq!(motion_transform(&cx, &root, ids!(drop_motion)).v, Mat4f::identity().v, "drawn where it rests");
 
         menu.close(&mut cx);
-        assert!(!root.borrow::<HamburgerMenu>().unwrap().part(live_id!(burger_pop)).as_popover().is_open(), "the popover let go at once");
+        assert!(!root.borrow::<HamburgerMenu>().unwrap().part(id!(burger_pop)).as_popover().is_open(), "the popover let go at once");
         travel_to(&mut cx, &root, 0.5);
         target.draw(&mut cx, &root, size);
         let (laid, list) = drawn(&cx, &sheet).expect("the panel is drawn on its way out");
@@ -2440,7 +2440,7 @@ mod tests {
                 // The last row, below where the growing panel reaches.
                 HamburgerSurface::Drop => {
                     let at = list.pos + dvec2(list.size.x * 0.5, list.size.y * 5.0 / 6.0);
-                    let holder = root.borrow::<HamburgerMenu>().unwrap().part(live_id!(burger_pop)).as_popover().content();
+                    let holder = root.borrow::<HamburgerMenu>().unwrap().part(id!(burger_pop)).as_popover().content();
                     let drawn = carried(&motion_transform(&cx, &root, ids!(drop_motion)), holder.area().rect(&cx));
                     (at, LiveId(3), drawn.pos.y + drawn.size.y < at.y)
                 }
@@ -2474,11 +2474,11 @@ mod tests {
         target.draw(&mut cx, &root, size);
         let inner = root.borrow::<HamburgerMenu>().unwrap();
         let burger = inner.burger(&cx).area().rect(&cx);
-        let holder = inner.part(live_id!(burger_pop)).as_popover().content().area().rect(&cx);
+        let holder = inner.part(id!(burger_pop)).as_popover().content().area().rect(&cx);
         assert!(burger.size.y > 0.0 && holder.size.y > 0.0);
         let gap = holder.pos.y - (burger.pos.y + burger.size.y);
         assert!((gap - 4.0).abs() < 0.01, "the panel hangs {gap} points below the button");
-        let wrapper = inner.part(live_id!(burger_pop)).area().rect(&cx);
+        let wrapper = inner.part(id!(burger_pop)).area().rect(&cx);
         assert_eq!(wrapper, burger, "the popover's rect is the button's");
         });
     }
@@ -2592,7 +2592,7 @@ mod tests {
                 HamburgerSurface::Drop => root
                     .borrow::<HamburgerMenu>()
                     .unwrap()
-                    .part(live_id!(burger_pop))
+                    .part(id!(burger_pop))
                     .as_popover()
                     .content()
                     .widget(&cx, ids!(drop_sheet)),
@@ -2646,7 +2646,7 @@ mod tests {
         assert_eq!(reported, vec![HamburgerAction::Selected(LiveId(2))]);
         assert!(menu.is_open(), "an arrow looks; it does not put the drawer away");
         assert!(root.borrow::<HamburgerMenu>().unwrap().close_frame.is_none());
-        let row = root.borrow::<HamburgerMenu>().unwrap().part(live_id!(inline_nav));
+        let row = root.borrow::<HamburgerMenu>().unwrap().part(id!(inline_nav));
         assert_eq!(row.as_nav_list().selected(), Some(LiveId(2)), "the row followed");
 
         let reported = deliver(&mut cx, &root, &key(KeyCode::ReturnKey));
@@ -2709,7 +2709,7 @@ mod tests {
         let reported = deliver(&mut cx, &root, &next_frame(frame));
         assert_eq!(reported, vec![HamburgerAction::Closed]);
         assert!(!menu.is_open());
-        assert!(!root.borrow::<HamburgerMenu>().unwrap().part(live_id!(burger_pop)).as_popover().is_open());
+        assert!(!root.borrow::<HamburgerMenu>().unwrap().part(id!(burger_pop)).as_popover().is_open());
 
         let _ = cx.capture_actions(|cx| menu.open(cx));
         target.draw(&mut cx, &root, size);
@@ -2766,8 +2766,8 @@ mod tests {
             assert!(!menu.is_open(), "{surface:?}");
             {
                 let inner = root.borrow::<HamburgerMenu>().unwrap();
-                assert!(!inner.part(live_id!(drawer)).as_dialog().is_open(), "{surface:?}");
-                assert!(!inner.part(live_id!(burger_pop)).as_popover().is_open(), "{surface:?}");
+                assert!(!inner.part(id!(drawer)).as_dialog().is_open(), "{surface:?}");
+                assert!(!inner.part(id!(burger_pop)).as_popover().is_open(), "{surface:?}");
                 assert!(!inner.burger(&cx).as_button().open(), "{surface:?}: the cross is bars again");
             }
             assert_eq!(cx.sweep_lock_area(), None, "{surface:?}: nothing is left holding the pointer");

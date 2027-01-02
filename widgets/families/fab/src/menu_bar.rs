@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(bar.defs.len(), 2);
         assert_eq!(bar.defs[0].label, "File");
         assert_eq!(bar.defs[0].items.len(), 4);
-        assert_eq!(bar.defs[0].items[0].id, live_id!(new_from_template));
+        assert_eq!(bar.defs[0].items[0].id, id!(new_from_template));
         assert_eq!(bar.defs[0].items[0].label, "New from template");
         assert_eq!(bar.defs[0].items[0].shortcut.as_deref(), Some("Cmd+N"));
         assert!(bar.defs[0].items[0].enabled);
@@ -1363,7 +1363,7 @@ mod tests {
     fn keyboard_navigation_skips_disabled_entries_fires_and_closes_on_blur() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(crate::script_mod);
-        let mut disabled = MenuEntry::item(live_id!(disabled), "Disabled", None);
+        let mut disabled = MenuEntry::item(id!(disabled), "Disabled", None);
         disabled.enabled = false;
         let mut bar = bare_bar(&mut cx);
         bar.defs = vec![
@@ -1372,13 +1372,13 @@ mod tests {
                 vec![
                     disabled,
                     MenuEntry::separator(),
-                    MenuEntry::item(live_id!(open), "Open", Some("Cmd+O")),
-                    MenuEntry::item(live_id!(save), "Save", Some("Cmd+S")),
+                    MenuEntry::item(id!(open), "Open", Some("Cmd+O")),
+                    MenuEntry::item(id!(save), "Save", Some("Cmd+S")),
                 ],
             ),
             MenuDef::new(
                 "Edit",
-                vec![MenuEntry::item(live_id!(undo), "Undo", Some("Cmd+Z"))],
+                vec![MenuEntry::item(id!(undo), "Undo", Some("Cmd+Z"))],
             ),
         ];
         bar.open(&mut cx, 0);
@@ -1425,7 +1425,7 @@ mod tests {
         let mut bar = bare_bar(&mut cx);
         bar.defs = vec![MenuDef::new(
             "Edit",
-            vec![MenuEntry::item(live_id!(undo), "Undo", Some("Cmd+Z"))],
+            vec![MenuEntry::item(id!(undo), "Undo", Some("Cmd+Z"))],
         )];
         // `Cmd` in a shortcut string is the logo modifier on macOS and Ctrl
         // everywhere else, so the press that fires this item is a different

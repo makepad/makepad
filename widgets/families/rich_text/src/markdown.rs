@@ -11,6 +11,7 @@ use crate::{
     HostGrants, WidgetMatchEvent,
 };
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -245,7 +246,7 @@ struct ListState {
     start_number: Option<u64>,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct Markdown {
     #[source]
     source: ScriptObjectRef,
@@ -253,6 +254,14 @@ pub struct Markdown {
     pub text_flow: TextFlow,
     #[live]
     body: ArcStringMut,
+    /// What `body` parsed to; None when it may have changed since.
+    #[rust]
+    events: Option<Vec<(MdEvent<'static>, Range<usize>)>>,
+    /// The open lists, and the open table's column alignments, of a draw: kept for their storage.
+    #[rust]
+    list_stack: Vec<ListState>,
+    #[rust]
+    table_alignments: Vec<Alignment>,
     #[live]
     paragraph_spacing: f64,
     #[live]
@@ -285,8 +294,6 @@ pub struct Markdown {
     /// The flat range of the formula whose tip the pointer raised.
     #[rust]
     math_tip_hovered: Option<Range<usize>>,
-    #[rust]
-    auto_id: u64,
     #[live]
     heading_base_scale: f64,
     /// Fetch HTTP images when the owner and the VM allow them. Off by default.
@@ -311,11 +318,21 @@ pub struct Markdown {
     /// dropped at the end of the draw.
     #[rust]
     images_drawn: Vec<WidgetUid>,
+    /// The body's image destinations resolved, in draw order: a redraw reads them back. New
+    /// folders or a new resolver empty it.
+    #[rust]
+    image_sources: Vec<ResolvedImage>,
     /// The folders a local image source is read from; `None` names no relative file.
     #[rust]
     picture_dirs: Option<PictureDirs>,
     #[rust]
     image_resolver: Option<ImageResolver>,
+}
+
+impl ScriptHook for Markdown {
+    fn on_after_apply(&mut self, _vm: &mut ScriptVm, _apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        self.events = None;
+    }
 }
 
 impl Widget for Markdown {
@@ -384,7 +401,6 @@ impl Widget for Markdown {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.auto_id = 0;
         self.images_drawn.clear();
         self.math_pass = self.math_pass.wrapping_add(1);
         self.math_tips.clear();
@@ -408,6 +424,7 @@ impl Widget for Markdown {
     fn set_text(&mut self, cx: &mut Cx, v: &str) {
         if self.body.as_ref() != v {
             self.body.set(v);
+            self.events = None;
             self.redraw(cx);
         }
     }
@@ -568,7 +585,7 @@ fn draw_formula(
     let tip = if math.use_widget { math_tip(math.checks, text, math.pass) } else { None };
     if math.use_widget && tip.is_none() {
         let entry_id = tf.new_counted_id();
-        let template = if display { live_id!(display_math) } else { live_id!(inline_math) };
+        let template = if display { id!(display_math) } else { id!(inline_math) };
         let hosted = host.is_some();
         // A heading's formula is as large as its text.
         let base = tf.font_size;
@@ -585,6 +602,10 @@ fn draw_formula(
                 tf.track_object(cx, item.area().rect(cx));
             }
         });
+        // The space behind a formula that starts a line is content.
+        if !display {
+            tf.first_thing_on_a_line = false;
+        }
     } else if display {
         tf.begin_code(cx);
         tf.fixed.push();
@@ -643,6 +664,7 @@ impl Markdown {
     pub fn set_picture_dirs(&mut self, cx: &mut Cx, dirs: Option<&PictureDirs>) {
         if self.picture_dirs.as_ref() != dirs {
             self.picture_dirs = dirs.cloned();
+            self.image_sources.clear();
             self.redraw(cx);
         }
     }
@@ -658,17 +680,24 @@ impl Markdown {
         }
         self.image_resolver = resolver;
         self.image_requests.clear();
+        self.image_sources.clear();
         self.redraw(cx);
     }
 
     fn process_markdown_doc(&mut self, cx: &mut Cx2d) {
         let body = std::mem::take(&mut self.body);
-        let parser = Parser::new_ext(
-            body.as_ref(),
-            Options::ENABLE_TABLES | Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH,
-        );
-        self.walk_events(cx, body.as_ref(), parser.into_offset_iter(), None);
+        let events = self.events.take().unwrap_or_else(|| {
+            Parser::new_ext(
+                body.as_ref(),
+                Options::ENABLE_TABLES | Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH,
+            )
+            .into_offset_iter()
+            .map(|(event, range)| (event.into_static(), range))
+            .collect()
+        });
+        self.walk_events(cx, body.as_ref(), events.iter().map(|(event, range)| (event, range.clone())), None);
         self.body = body;
+        self.events = Some(events);
     }
 
     /// Draws markdown events the host parsed from `source` instead of the
@@ -679,10 +708,9 @@ impl Markdown {
         cx: &mut Cx2d,
         walk: Walk,
         source: &str,
-        events: impl IntoIterator<Item = (MdEvent<'e>, Range<usize>)>,
+        events: impl IntoIterator<Item = (impl Borrow<MdEvent<'e>>, Range<usize>)>,
         host: &mut MarkdownHost<'_>,
     ) {
-        self.auto_id = 0;
         self.images_drawn.clear();
         self.math_pass = self.math_pass.wrapping_add(1);
         self.math_tips.clear();
@@ -699,24 +727,27 @@ impl Markdown {
         &mut self,
         cx: &mut Cx2d,
         source: &str,
-        events: impl IntoIterator<Item = (MdEvent<'e>, Range<usize>)>,
+        events: impl IntoIterator<Item = (impl Borrow<MdEvent<'e>>, Range<usize>)>,
         mut host: Option<&mut MarkdownHost<'_>>,
     ) {
         let tf = &mut self.text_flow;
         // Track state for nested formatting
-        let mut list_stack: Vec<ListState> = Vec::new();
+        let list_stack = &mut self.list_stack;
+        list_stack.clear();
         let mut is_first_block = !host.as_ref().is_some_and(|host| host.follows_block);
         // Right after a list item's marker: the item's first paragraph (a
         // loose list wraps its text in one) stays on the marker's line.
         let mut at_item_start = false;
         // Per-column alignments for the current table, and the current cell's
         // column index within its row. Both are reset when a new table starts.
-        let mut table_alignments: Vec<Alignment> = Vec::new();
+        let table_alignments = &mut self.table_alignments;
+        table_alignments.clear();
         let mut table_cell_index: usize = 0;
         // Nesting depth inside `![alt](src)`, and whether the image is drawn,
         // in which case its alt text is not; until it loads (or when it
         // cannot) the alt text stands in for it.
         let mut image_depth: usize = 0;
+        let mut images_seen: usize = 0;
         let mut image_drawn = false;
         // Where the flow's text stood when the open image started: the image
         // (or its alt text) is one object for its whole source.
@@ -735,8 +766,9 @@ impl Markdown {
         let mut block_text_starts: Vec<usize> = Vec::new();
 
         for (event, range) in events {
+            let event = event.borrow();
             if image_drawn {
-                match &event {
+                match event {
                     MdEvent::Start(Tag::Image { .. }) => { image_depth += 1; continue; }
                     MdEvent::End(TagEnd::Image) if image_depth > 1 => { image_depth -= 1; continue; }
                     MdEvent::End(TagEnd::Image) => {}
@@ -755,7 +787,7 @@ impl Markdown {
             // the place typing would fill (after the space past its pipe), so
             // a caret stands in it and a click lands in it. A cell a short row
             // leaves out has no source and holds none.
-            if let (Some(host), MdEvent::End(TagEnd::TableCell)) = (host.as_deref_mut(), &event) {
+            if let (Some(host), MdEvent::End(TagEnd::TableCell)) = (host.as_deref_mut(), event) {
                 let started = block_text_starts.last().copied().unwrap_or(0);
                 let missing = range.is_empty() && (range.start == 0 || source.as_bytes()[range.start - 1] == b'\n');
                 if tf.text_len() == started && !missing {
@@ -768,7 +800,7 @@ impl Markdown {
             if let (
                 Some(host),
                 MdEvent::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell),
-            ) = (host.as_deref_mut(), &event)
+            ) = (host.as_deref_mut(), event)
             {
                 let started = block_text_starts.pop().unwrap_or(0);
                 if tf.text_len() == started {
@@ -832,7 +864,7 @@ impl Markdown {
                         (true, Some(MarkdownHost { list_start: Some(start), .. })) if first_number.is_some() => {
                             Some(*start)
                         }
-                        _ => first_number,
+                        _ => *first_number,
                     };
                     list_stack.push(ListState {
                         start_number: first_number,
@@ -847,18 +879,15 @@ impl Markdown {
                         tf.new_line_collapsed(cx);
                     }
                     is_first_block = false;
-                    let marker = if let Some(state) = list_stack.last_mut() {
-                        if state.start_number.is_some() {
-                            // Ordered list - use and increment the counter
+                    let marker: CompactStr = match list_stack.last_mut() {
+                        // Ordered list - use and increment the counter
+                        Some(state) if state.start_number.is_some() => {
                             let num = state.current_number;
                             state.current_number += 1;
-                            format!("{}.", num)
-                        } else {
-                            // Unordered list - use bullet
-                            "•".to_string()
+                            format_args!("{num}.").into()
                         }
-                    } else {
-                        "•".to_string()
+                        // Unordered list - use bullet
+                        _ => "•".into(),
                     };
                     tf.begin_list_item(cx, &marker, 2.5);
                     at_item_start = true;
@@ -899,8 +928,7 @@ impl Markdown {
                     }
                 }
                 MdEvent::Start(Tag::Link { dest_url, .. }) => {
-                    self.auto_id += 1;
-                    let item = tf.item(cx, LiveId(self.auto_id), live_id!(link));
+                    let item = tf.item_counted(cx, id!(link));
                     item.as_markdown_link().set_href(&dest_url);
                     item.draw_all_unscoped(cx);
                 }
@@ -911,10 +939,11 @@ impl Markdown {
                     image_depth += 1;
                     if image_depth == 1 {
                         image_flat_start = tf.text_len();
-                        let source = image_source(&dest_url, self.picture_dirs.as_ref(), self.image_resolver.as_ref());
+                        let source = resolved_image(&mut self.image_sources, images_seen, &dest_url, self.picture_dirs.as_ref(), self.image_resolver.as_ref());
+                        images_seen += 1;
                         image_drawn = match source {
                             None => {
-                                let item = tf.item_counted(cx, live_id!(image_unavailable));
+                                let item = tf.item_counted(cx, id!(image_unavailable));
                                 if let Some(mut label) = item.borrow_mut::<crate::label::Label>() {
                                     label.draw_text.color = muted(tf.font_color);
                                     label.draw_text.text_style.font_size = tf.font_size;
@@ -923,7 +952,7 @@ impl Markdown {
                                 tf.track_object(cx, item.area().rect(cx));
                                 true
                             }
-                            Some(source) if image_allowed(cx, &source, self.load_http_images) => {
+                            Some(source) if image_allowed(cx, source, self.load_http_images) => {
                                 let supplied = host.as_deref().and_then(|host| {
                                     let dest = dest_url.as_ref();
                                     if let Some(texture) = host.pictures.and_then(|p| p.get(dest)) {
@@ -932,7 +961,7 @@ impl Markdown {
                                     host.svg_pictures.and_then(|p| p.get(dest))
                                         .map(|bytes| bytes.as_ref().map(SuppliedPicture::Svg))
                                 });
-                                draw_inline_image(cx, tf, &mut self.image_requests, &mut self.images_drawn, &source, supplied)
+                                draw_inline_image(cx, tf, &mut self.image_requests, &mut self.images_drawn, source, supplied)
                             }
                             Some(_) => false,
                         };
@@ -953,7 +982,7 @@ impl Markdown {
                     }
                     is_first_block = false;
                     // Check if this is a runsplash block
-                    let is_runsplash = matches!(&kind, CodeBlockKind::Fenced(lang) if lang.as_ref() == "runsplash");
+                    let is_runsplash = matches!(kind, CodeBlockKind::Fenced(lang) if lang.as_ref() == "runsplash");
                     if is_runsplash {
                         self.in_splash_block = true;
                         self.splash_block_string.clear();
@@ -968,7 +997,7 @@ impl Markdown {
                             buffering_code = true;
                             code_runs.clear();
                             code_language.clear();
-                            if let CodeBlockKind::Fenced(info) = &kind {
+                            if let CodeBlockKind::Fenced(info) = kind {
                                 code_language.push_str(info.split_whitespace().next().unwrap_or(""));
                             }
                         }
@@ -1062,9 +1091,9 @@ impl Markdown {
                 }
                 MdEvent::Text(text) => {
                     if self.in_splash_block {
-                        self.splash_block_string.push_str(&text);
+                        self.splash_block_string.push_str(text);
                     } else if self.in_code_block {
-                        self.code_block_string.push_str(&text);
+                        self.code_block_string.push_str(text);
                     } else if buffering_code {
                         code_runs.push((range, text.to_string()));
                     } else if host.is_some() {
@@ -1114,7 +1143,7 @@ impl Markdown {
                         let flat_start = tf.text_len();
                         tf.fixed.push();
                         tf.font_colors.push(muted(tf.font_color));
-                        tf.draw_text(cx, if checked { "[x] " } else { "[ ] " });
+                        tf.draw_text(cx, if *checked { "[x] " } else { "[ ] " });
                         tf.font_colors.pop();
                         tf.fixed.pop();
                         if let Some(host) = host.as_deref_mut() {
@@ -1186,7 +1215,7 @@ impl Markdown {
                     }
                     is_first_block = false;
                     tf.begin_table(cx, alignments.len());
-                    table_alignments = alignments;
+                    table_alignments.clone_from(alignments);
                     table_cell_index = 0;
                 }
                 MdEvent::End(TagEnd::Table) => {
@@ -1231,20 +1260,21 @@ impl Markdown {
                     // Support a handful of inline HTML tags that have no
                     // CommonMark equivalent. Anything not matched is ignored,
                     // matching the pre-existing behavior; a host sees it.
-                    match text.trim().to_ascii_lowercase().as_str() {
-                        "<sub>" => {
+                    let tag = text.trim();
+                    match ["<sub>", "</sub>", "<sup>", "</sup>"].into_iter().find(|known| tag.eq_ignore_ascii_case(known)) {
+                        Some("<sub>") => {
                             tf.push_size_rel_scale(0.7);
                             tf.y_shift_scales.push(0.55);
                         }
-                        "</sub>" => {
+                        Some("</sub>") => {
                             tf.font_sizes.pop();
                             tf.y_shift_scales.pop();
                         }
-                        "<sup>" => {
+                        Some("<sup>") => {
                             tf.push_size_rel_scale(0.7);
                             tf.y_shift_scales.push(-0.2);
                         }
-                        "</sup>" => {
+                        Some("</sup>") => {
                             tf.font_sizes.pop();
                             tf.y_shift_scales.pop();
                         }
@@ -1263,6 +1293,7 @@ impl Markdown {
                 block_text_starts.push(tf.text_len());
             }
         }
+        self.image_sources.truncate(images_seen);
         // Caret places in no empty block: a blank line after the last block.
         if let Some(host) = host.as_deref_mut() {
             if host.anchors.iter().any(|(_, rect)| rect.is_none()) {
@@ -1361,7 +1392,7 @@ fn draw_inline_image(
     supplied: Option<Option<SuppliedPicture<'_>>>,
 ) -> bool {
     let entry_id = tf.new_counted_id();
-    let item = tf.item(cx, entry_id, live_id!(inline_image));
+    let item = tf.item(cx, entry_id, id!(inline_image));
     let uid = item.widget_uid();
     drawn.push(uid);
     let image = item.as_image();
@@ -1610,6 +1641,34 @@ pub fn image_source(src: &str, dirs: Option<&PictureDirs>, resolver: Option<&Ima
     }
 }
 
+/// An image destination of the body and what it resolved to.
+struct ResolvedImage {
+    /// The destination, empty where `source` holds the same text (a URL) or an owner's resolver
+    /// answered (it is asked at every draw: its answer may change).
+    dest: String,
+    source: Option<ImageSource>,
+}
+
+impl ResolvedImage {
+    fn is_for(&self, dest: &str) -> bool {
+        match &self.source {
+            Some(ImageSource::Http(url) | ImageSource::Data(url)) => url == dest,
+            _ => self.dest == dest,
+        }
+    }
+}
+
+/// [`image_source`] of the draw's image number `at`, from `resolved` when it is there.
+fn resolved_image<'a>(resolved: &'a mut Vec<ResolvedImage>, at: usize, dest: &str, dirs: Option<&PictureDirs>, resolver: Option<&ImageResolver>) -> Option<&'a ImageSource> {
+    if resolver.is_some() || !resolved.get(at).is_some_and(|known| known.is_for(dest)) {
+        let source = image_source(dest, dirs, resolver);
+        let held = resolver.is_some() || matches!(source, Some(ImageSource::Http(_) | ImageSource::Data(_)));
+        resolved.truncate(at);
+        resolved.push(ResolvedImage { dest: if held { String::new() } else { dest.to_owned() }, source });
+    }
+    resolved[at].source.as_ref()
+}
+
 /// Whether the current VM's grants permit this image to load.
 pub fn image_allowed(cx: &Cx, source: &ImageSource, load_http: bool) -> bool {
     match source {
@@ -1841,7 +1900,11 @@ impl MarkdownLinkRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
-        inner.href = v.to_string();
+        // Drawn again with the url it has: a draw sets it each time.
+        if inner.href != v {
+            inner.href.clear();
+            inner.href.push_str(v);
+        }
     }
 }
 
@@ -1859,10 +1922,144 @@ pub enum MarkdownAction {
     },
 }
 
+#[cfg(all(test, not(all(target_arch = "wasm32", target_feature = "atomics"))))]
+#[path = "../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{html::guard_test_support, widget_async::with_isolate, CxSplashVmExt};
+
+    /// A redraw walks the parse it has; a new body, by `set_text` or by script, is parsed again.
+    #[test]
+    fn a_redraw_does_not_parse_the_body_again() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut md = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {use mod.widgets.* Markdown{selectable: true body: "first"}});
+            Markdown::script_from_value(vm, value)
+        });
+        let mut draw = |cx: &mut Cx, md: &mut Markdown| {
+            guard_test_support::frame(cx, &pass, &mut list, |cx| {
+                md.draw_walk_all(cx, &mut Scope::empty(), Walk::fixed(240., 100.));
+            });
+            md.tracked_text().to_string()
+        };
+        assert!(draw(&mut cx, &mut md).contains("first"));
+
+        let row = "- a **bold** word and `code` in a list item\n- [a link](https://example.invalid/) after it\n";
+        let body = format!("# Title\n\n3. three\n4. four\n\n{}\n| a | b |\n|---|--:|\n| 1 | 2 |\n", row.repeat(20));
+        md.set_text(&mut cx, &body);
+        assert!(md.events.is_none());
+        let shown = draw(&mut cx, &mut md);
+        assert!(shown.contains("bold") && !shown.contains("first"), "{shown}");
+        let parsed = md.events.as_ref().unwrap().as_ptr();
+        for _ in 0..3 {
+            assert_eq!(draw(&mut cx, &mut md), shown);
+        }
+        assert_eq!(md.events.as_ref().unwrap().as_ptr(), parsed);
+
+        cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {use mod.widgets.* Markdown{selectable: true body: "second"}});
+            md.script_apply(vm, &Apply::Reload, &mut Scope::empty(), value);
+        });
+        assert!(draw(&mut cx, &mut md).contains("second"));
+    }
+
+    /// A redraw allocates nothing, whatever the document's length: no event, bullet, link url, tag
+    /// or image destination makes a heap block, whether the picture is drawn or its alt text is.
+    /// Links and pictures keep their own widgets: one taking the other's place remakes both.
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    #[test]
+    fn a_longer_body_redraws_without_more_allocations() {
+        use crate::makepad_draw::image_cache::{ensure_image_cache, ImageCache};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        ensure_image_cache(&mut cx);
+        let dirs = PictureDirs::new(Path::new(if cfg!(windows) { r"C:\virtual\docs" } else { "/virtual/docs" })).unwrap();
+        let texture = Texture::new_with_format(&mut cx, TextureFormat::VecBGRAu8_32 {
+            width: 2, height: 2, data: Some(vec![0xffff_ffff; 4]), updated: TextureUpdated::Full,
+        });
+        cx.get_global::<ImageCache>().insert_loaded(dirs.base().join("local.png"), texture);
+        let text = "- a **bold** word\n  - H<sub>2</sub>O and [a link](https://example.invalid/)\n\n1. one\n\n";
+        let svg = "![d](data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%224%22%20height=%224%22/%3E)\n\n";
+        let mut steady = Vec::new();
+        for (kind, image, requested) in [
+            ("text", "", 0), ("http, not allowed", "![h](https://example.invalid/a.png)\n\n", 0), ("data svg", svg, 1),
+            ("local file", "![f](local.png)\n\n", 1), ("unavailable", "![none](ftp://example.invalid/)\n\n", 0),
+        ] {
+            for rows in [4, 40] {
+                let pass = DrawPass::new(&mut cx);
+                let mut list = DrawList2d::new(&mut cx);
+                let mut md = cx.with_vm(|vm| {
+                    let value = crate::script_eval!(vm, {use mod.widgets.* Markdown{}});
+                    Markdown::script_from_value(vm, value)
+                });
+                md.set_picture_dirs(&mut cx, Some(&dirs));
+                md.set_text(&mut cx, &format!("{}| a | b |\n|---|--:|\n| 1 | 2 |\n", format!("{text}{image}").repeat(rows)));
+                let mut frame = |md: &mut Markdown| {
+                    let mut allocations = 0;
+                    guard_test_support::frame(&mut cx, &pass, &mut list, |cx| {
+                        allocations = test_alloc::measured(|| { md.draw_walk_all(cx, &mut Scope::empty(), Walk::fixed(240., 100.)); });
+                    });
+                    allocations
+                };
+                assert!(frame(&mut md) > 0, "premise: the first draw parses and shapes");
+                for _ in 0..3 {
+                    frame(&mut md);
+                }
+                steady.push((kind, rows, std::array::from_fn::<usize, 6, _>(|_| frame(&mut md))));
+                assert_eq!(md.image_requests.len(), requested * rows, "{kind}");
+                assert_eq!(md.image_sources.len(), if image.is_empty() { 0 } else { rows }, "{kind}");
+            }
+        }
+        assert!(steady.iter().all(|(_, _, frames)| *frames == [0; 6]), "allocations of each redraw: {steady:?}");
+    }
+
+    /// What a destination resolved to is read back until the destination, the folders or the
+    /// owner's resolver change; an owner's resolver is asked at every draw.
+    #[test]
+    fn a_resolved_image_follows_its_destination_folders_and_resolver() {
+        let docs = |name: &str| PictureDirs::new(&Path::new(if cfg!(windows) { r"C:\" } else { "/" }).join(name)).unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut md = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {use mod.widgets.* Markdown{}});
+            Markdown::script_from_value(vm, value)
+        });
+        let mut sources = |md: &mut Markdown, cx: &mut Cx| {
+            guard_test_support::frame(cx, &pass, &mut list, |cx| { md.draw_walk_all(cx, &mut Scope::empty(), Walk::fixed(240., 100.)); });
+            md.image_sources.iter().map(|known| known.source.clone()).collect::<Vec<_>>()
+        };
+        let file = |dirs: &PictureDirs, name: &str| Some(ImageSource::FileIn { path: dirs.base().join(name), root: dirs.root().to_path_buf() });
+        let http = |url: &str| Some(ImageSource::Http(url.into()));
+        let (a, b) = (docs("a"), docs("b"));
+        md.set_picture_dirs(&mut cx, Some(&a));
+        md.set_text(&mut cx, "![x](x.png) ![h](https://example.invalid/1)");
+        assert_eq!(sources(&mut md, &mut cx), [file(&a, "x.png"), http("https://example.invalid/1")]);
+        md.set_picture_dirs(&mut cx, Some(&b));
+        assert_eq!(sources(&mut md, &mut cx), [file(&b, "x.png"), http("https://example.invalid/1")]);
+        md.set_text(&mut cx, "![h](https://example.invalid/2) ![x](y.png) ![x](x.png)");
+        assert_eq!(sources(&mut md, &mut cx), [http("https://example.invalid/2"), file(&b, "y.png"), file(&b, "x.png")]);
+        md.set_text(&mut cx, "![x](y.png)");
+        assert_eq!(sources(&mut md, &mut cx), [file(&b, "y.png")]);
+
+        let answers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = answers.clone();
+        md.set_image_resolver(&mut cx, Some(Arc::new(move |_| {
+            Some(ImageSource::Data(format!("data:,{}", asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed))))
+        })));
+        for n in 0..2 {
+            assert_eq!(sources(&mut md, &mut cx), [Some(ImageSource::Data(format!("data:,{n}")))]);
+        }
+        md.set_image_resolver(&mut cx, None);
+        assert_eq!(sources(&mut md, &mut cx), [file(&b, "y.png")]);
+    }
 
     #[test]
     fn markdown_link_obeys_open_url_grant() {
@@ -2239,6 +2436,34 @@ mod tests {
             assert_eq!(image_file_in(&blobs, Path::new(name)), None, "{name:?} leaves the folder");
         }
         assert_eq!(PictureDirs::new(Path::new("blobs")), None, "a relative folder confines nothing");
+    }
+
+    #[test]
+    fn space_after_a_formula_that_starts_a_line_is_kept() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        cx.global::<crate::widget_hooks::IsolateFamilies>().0.push(crate::rich_text_mod);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let vm = cx.alloc_splash_vm();
+        with_isolate(&mut cx, vm, |cx| {
+            let mut md = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {use mod.widgets.* Markdown{
+                    selectable: true use_math_widget: true
+                    inline_math := MathView{} display_math := MathView{}
+                }});
+                Markdown::script_from_value(vm, value)
+            });
+            for (body, text) in [("$x$ is real", "\u{fffc} is real"), ("so $x$ is real", "so \u{fffc} is real")] {
+                let mut host = MarkdownHost::default();
+                guard_test_support::frame(cx, &pass, &mut list, |cx| {
+                    let events = Parser::new_ext(body, Options::ENABLE_MATH).into_offset_iter();
+                    md.draw_events(cx, Walk::fixed(240., 100.), body, events, &mut host);
+                });
+                assert_eq!(md.tracked_text().trim_end(), text, "{body:?}");
+            }
+        });
+        cx.free_splash_vm(vm);
     }
 
     /// Bytes an owner holds load as they are: allowed under any grants, requested once under

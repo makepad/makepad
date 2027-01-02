@@ -19,6 +19,7 @@ pub use makepad_font_core::raster::{
     OutlineSdf, RasterizedGlyph, Settings,
 };
 use makepad_font_core::raster::{plan_color, plan_outline_raster, COLOR_PADDING};
+use smallvec::SmallVec;
 
 /// Frames a glyph may go undrawn before the session lets go of its atlas slot.
 const IDLE_FRAMES: u64 = 600;
@@ -89,6 +90,23 @@ struct Held {
     used: u64,
 }
 
+/// A size of a glyph the host had no room for, and the frame it was last drawn in (0: not since
+/// the host's answer).
+struct NoRoom {
+    dpxs_bits: u32,
+    used: u64,
+}
+
+/// A font the session opened with the host.
+struct LocalFont {
+    /// The font file and face it's an instance of (a key of `GlyphClient::groups`).
+    group: u64,
+    /// Its variation axis values: the nearest instance stands in for a new one.
+    coords: Vec<(u32, f32)>,
+    /// The host couldn't open it.
+    failed: bool,
+}
+
 /// What `GlyphClient::slug` answers: the glyph's curves (or the zero-curve box while they are on
 /// their way), or nothing to draw.
 pub enum SlugLookup {
@@ -107,18 +125,16 @@ pub enum Lookup {
 #[derive(Default)]
 pub struct GlyphClient {
     locals: FxHashMap<FontId, u32>,
-    /// the font file (and face) each local font is an instance of, and the locals per file:
-    /// instances of one variable font (animated weight/width) stand in for each other
-    group_of: FxHashMap<u32, u64>,
+    /// The opened fonts: local id `n` is at `n - 1`, as 0 names no font (see `local_font`).
+    fonts: Vec<LocalFont>,
+    /// The locals per font file and face: instances of one variable font (animated weight/width)
+    /// stand in for each other.
     groups: FxHashMap<u64, Vec<u32>>,
-    /// each local font's variation axis values: the nearest instance stands in for a new one
-    coords_of: FxHashMap<u32, Vec<(u32, f32)>>,
-    fonts: FxHashMap<u32, FontId>,
-    failed: FxHashSet<u32>,
-    next_local: u32,
-    ready: FxHashMap<Key, Vec<Held>>,
+    /// Nearly every glyph is held at one size, and nearly every slot by one entry: neither
+    /// allocates beyond its map.
+    ready: FxHashMap<Key, SmallVec<[Held; 1]>>,
     /// atlas slot -> the held entries that sit in it, and its generation
-    slots: FxHashMap<u32, (u32, Vec<(Key, u32)>)>,
+    slots: FxHashMap<u32, (u32, SmallVec<[(Key, u32); 1]>)>,
     requested: FxHashSet<(Key, u32)>,
     draw_pending: FxHashSet<(Key, u32)>,
     out_opens: Vec<OpenSpec>,
@@ -153,9 +169,9 @@ pub struct GlyphClient {
     /// The host took slots back: the next frame end touches the ones in use, so its next eviction
     /// knows what's on screen.
     touch_soon: bool,
-    /// Glyphs the host had no room for (`NO_ROOM`), and the frame each was last drawn in (0: not
-    /// since its answer). They draw without holding a frame back, and are asked for again at a touch.
-    no_room: FxHashMap<(Key, u32), u64>,
+    /// Glyphs the host had no room for (`NO_ROOM`), by size; no list is empty. They draw without
+    /// holding a frame back, and are asked for again at a touch.
+    no_room: FxHashMap<Key, SmallVec<[NoRoom; 1]>>,
     /// The next touch asks again for the glyphs in `no_room` still drawn.
     retry_no_room: bool,
 }
@@ -193,12 +209,8 @@ impl GlyphClient {
         if let Some(local) = self.locals.get(&font.id()) {
             return *local;
         }
-        self.next_local += 1;
-        let local = self.next_local;
-        self.locals.insert(font.id(), local);
-        self.fonts.insert(local, font.id());
         let data = font.data();
-        {
+        let group = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             match data.path() {
@@ -206,18 +218,40 @@ impl GlyphClient {
                 None => (data.as_slice().len(), data.as_slice().as_ptr() as usize).hash(&mut h),
             }
             font.face().index().hash(&mut h);
-            let g = h.finish();
-            self.group_of.insert(local, g);
-            self.groups.entry(g).or_default().push(local);
-        }
+            h.finish()
+        };
         let source = match data.path() {
             Some(path) => OpenSource::Path(path.to_string_lossy().into_owned()),
             None => OpenSource::Bytes(data.as_slice().to_vec()),
         };
         let vars = font.variation_coords();
-        self.coords_of.insert(local, vars.clone());
+        self.fonts.push(LocalFont { group, coords: vars.clone(), failed: false });
+        let local = self.fonts.len() as u32;
+        self.locals.insert(font.id(), local);
+        self.groups.entry(group).or_default().push(local);
         self.out_opens.push(OpenSpec { local, index: font.face().index(), vars, source });
         local
+    }
+
+    /// The font `local` names: none for 0 (no font) or an id this session never gave out.
+    fn local_font(&self, local: u32) -> Option<&LocalFont> {
+        self.fonts.get((local as usize).checked_sub(1)?)
+    }
+
+    /// Notes that a glyph the host had no room for is drawn now. False when there was room, or it
+    /// wasn't asked for yet.
+    fn draw_without_room(&mut self, key: &Key, bits: u32) -> bool {
+        if self.no_room.is_empty() {
+            return false;
+        }
+        let frame = self.frame;
+        let size = self.no_room.get_mut(key).and_then(|sizes| sizes.iter_mut().find(|n| n.dpxs_bits == bits));
+        size.map(|n| n.used = frame).is_some()
+    }
+
+    fn has_no_room(&self, key: &Key, bits: u32) -> bool {
+        !self.no_room.is_empty()
+            && self.no_room.get(key).is_some_and(|sizes| sizes.iter().any(|n| n.dpxs_bits == bits))
     }
 
     /// The glyph at about this size. A glyph of another size stands in while the exact one is on its
@@ -229,7 +263,7 @@ impl GlyphClient {
 
     /// `lookup` by the session's font id (the font is open already).
     fn lookup_local(&mut self, local: u32, glyph: GlyphId, dpxs: f32, kind: u32) -> Lookup {
-        if self.failed.contains(&local) {
+        if self.local_font(local).is_some_and(|f| f.failed) {
             return Lookup::Empty;
         }
         let sizeless = kind == wire::kind::SLUG;
@@ -266,15 +300,14 @@ impl GlyphClient {
         // arrives, so without a stand-in it presented the letter blank: the motion deck's weight
         // wave flickered, a letter vanishing on each frame its weight stepped to a new value.
         if stand_in.is_none() {
-            if let Some(members) = self.group_of.get(&local).and_then(|g| self.groups.get(g)) {
+            if let Some((font, members)) = self.local_font(local).and_then(|f| Some((f, self.groups.get(&f.group)?))) {
                 let want = dpxs.max(f32::MIN_POSITIVE);
-                let coords = self.coords_of.get(&local);
                 let mut best: Option<(f32, HalGlyphEntry)> = None;
                 for &other in members.iter().filter(|o| **o != local) {
                     let Some(held) = self.ready.get(&(other, glyph, kind)) else { continue };
                     for h in held.iter().filter(|h| h.entry.atlas_kind != wire::glyph::EMPTY) {
                         let r = if sizeless {
-                            axis_distance(coords, self.coords_of.get(&other))
+                            axis_distance(&font.coords, self.local_font(other).map_or(&[], |f| &f.coords))
                         } else {
                             ratio(f32::from_bits(h.dpxs_bits), want)
                         };
@@ -287,7 +320,7 @@ impl GlyphClient {
             }
         }
         // one the host had no room for is asked for again only at a touch, and never waited for
-        let no_room = self.no_room.get_mut(&(key, bits)).map(|used| *used = frame).is_some();
+        let no_room = self.draw_without_room(&key, bits);
         if !no_room && self.requested.insert((key, bits)) {
             self.out_requests.entry((local, kind)).or_default().push((glyph as u32, dpxs));
         }
@@ -340,7 +373,7 @@ impl GlyphClient {
 
     /// The SDF if it's held, or `Unavailable` if none is coming; `None` when it has to be asked for.
     fn held_outline_sdf(&mut self, local: u32, glyph: GlyphId, dpxs: f32) -> Option<OutlineSdf> {
-        if self.failed.contains(&local) {
+        if self.local_font(local).is_some_and(|f| f.failed) {
             return Some(OutlineSdf::Unavailable);
         }
         let bits = dpxs.to_bits();
@@ -357,8 +390,7 @@ impl GlyphClient {
             return Some(OutlineSdf::Ready(self.rasterized_from(&entry, source)));
         }
         // one the host had no room for draws its slug curves, and is asked for again only at a touch
-        if let Some(used) = self.no_room.get_mut(&(key, bits)) {
-            *used = frame;
+        if self.draw_without_room(&key, bits) {
             self.uses.push([local, glyph as u32, wire::kind::SDF]);
             self.uses_awaited = true;
             return Some(OutlineSdf::Unavailable);
@@ -529,7 +561,9 @@ impl GlyphClient {
 
     pub fn on_opened(&mut self, local: u32, status: u32) {
         if status != wire::font_status::OPENED {
-            self.failed.insert(local);
+            if let Some(font) = (local as usize).checked_sub(1).and_then(|i| self.fonts.get_mut(i)) {
+                font.failed = true;
+            }
             // nothing will come for what was asked of it
             self.requested.retain(|((l, _, _), _)| *l != local);
         }
@@ -575,14 +609,20 @@ impl GlyphClient {
             if e.atlas_kind == wire::glyph::NO_ROOM {
                 // asked for once more if it's still drawn at the next touch, which tells the host
                 // exactly what's on screen, then only once there may be room
-                if let std::collections::hash_map::Entry::Vacant(v) = self.no_room.entry((key, e.dpxs_bits)) {
-                    v.insert(0);
+                let sizes = self.no_room.entry(key).or_default();
+                if sizes.iter().all(|n| n.dpxs_bits != e.dpxs_bits) {
+                    sizes.push(NoRoom { dpxs_bits: e.dpxs_bits, used: 0 });
                     self.retry_no_room = true;
                     self.touch_soon = true;
                 }
                 continue;
             }
-            self.no_room.remove(&(key, e.dpxs_bits));
+            if let Some(sizes) = self.no_room.get_mut(&key) {
+                sizes.retain(|n| n.dpxs_bits != e.dpxs_bits);
+                if sizes.is_empty() {
+                    self.no_room.remove(&key);
+                }
+            }
             let held = self.ready.entry(key).or_default();
             match held.iter_mut().find(|h| h.dpxs_bits == e.dpxs_bits) {
                 Some(h) => {
@@ -592,7 +632,7 @@ impl GlyphClient {
                 None => held.push(Held { dpxs_bits: e.dpxs_bits, entry: *e, used: frame }),
             }
             if e.slot != 0 {
-                self.slots.entry(e.slot).or_insert_with(|| (e.slot_gen, Vec::new())).1.push((key, e.dpxs_bits));
+                self.slots.entry(e.slot).or_insert_with(|| (e.slot_gen, SmallVec::new())).1.push((key, e.dpxs_bits));
             }
         }
     }
@@ -659,8 +699,10 @@ impl GlyphClient {
             }
         }
         if !self.no_room.is_empty() {
-            for (_, used) in self.no_room.iter_mut().filter(|((k, _), _)| *k == key) {
-                *used = frame;
+            if let Some(sizes) = self.no_room.get_mut(&key) {
+                for n in sizes.iter_mut() {
+                    n.used = frame;
+                }
             }
         }
     }
@@ -697,27 +739,30 @@ impl GlyphClient {
         let last = std::mem::replace(&mut self.touched_at, self.frame);
         // only this frame's glyphs when the host needs to know exactly what's on screen
         let since = if soon { self.frame - 1 } else { last };
-        let mut touched: Vec<(u32, u32)> = Vec::new();
+        self.out_touches.clear();
         for held in self.ready.values() {
             for h in held {
                 if h.used >= since && h.entry.slot != 0 {
-                    touched.push((h.entry.slot, h.entry.slot_gen));
+                    self.out_touches.push((h.entry.slot, h.entry.slot_gen));
                 }
             }
         }
-        touched.sort_unstable();
-        touched.dedup();
-        self.out_touches = touched;
+        self.out_touches.sort_unstable();
+        self.out_touches.dedup();
         if std::mem::take(&mut self.retry_no_room) {
             // the host places them once it has this touch, so it can take back what's not drawn now
             let mut again = Vec::new();
-            self.no_room.retain(|key, used| {
-                let drawn = *used >= since;
-                if drawn {
-                    again.push(*key);
-                }
-                // one still on its way stays until its answer, so that answer isn't news
-                drawn || self.requested.contains(key)
+            let requested = &self.requested;
+            self.no_room.retain(|key, sizes| {
+                sizes.retain(|n| {
+                    let drawn = n.used >= since;
+                    if drawn {
+                        again.push((*key, n.dpxs_bits));
+                    }
+                    // one still on its way stays until its answer, so that answer isn't news
+                    drawn || requested.contains(&(*key, n.dpxs_bits))
+                });
+                !sizes.is_empty()
             });
             for (key, bits) in again {
                 if self.requested.insert((key, bits)) {
@@ -756,13 +801,13 @@ impl GlyphClient {
         let mut background_requests: Vec<GlyphRequest> = self.out_background_requests.drain().map(|(local, glyphs)| (local, wire::kind::SDF, glyphs)).collect();
         background_requests.sort_by_key(|r| r.0);
         // the ASCII goes last, so the host starts on this frame's own glyphs
-        for (local, dpxs, ascii) in self.out_prewarms.drain(..) {
+        for (local, dpxs, ascii) in std::mem::take(&mut self.out_prewarms) {
             let bits = dpxs.to_bits();
             let mut glyphs = Vec::new();
             for id in ascii {
                 let key: Key = (local, id, wire::kind::SDF);
                 let is_held = self.ready.get(&key).is_some_and(|held| held.iter().any(|h| h.dpxs_bits == bits));
-                if !is_held && !self.no_room.contains_key(&(key, bits)) && self.requested.insert((key, bits)) {
+                if !is_held && !self.has_no_room(&key, bits) && self.requested.insert((key, bits)) {
                     glyphs.push((id as u32, dpxs));
                 }
             }
@@ -776,18 +821,23 @@ impl GlyphClient {
         Outbox { opens: std::mem::take(&mut self.out_opens), requests, background_requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending, awaited_without_list }
     }
 
-    /// Takes back an outbox's pending list once the host has been told, for the next frame's.
+    /// Takes back an outbox's pending and touch lists once the host has been told, for the next
+    /// frame's.
     pub fn recycle(&mut self, outbox: Outbox) {
-        let mut pending = outbox.pending;
+        let Outbox { mut pending, mut touches, .. } = outbox;
         pending.clear();
         self.out_pending = pending;
+        // touches made since that outbox was taken are still to be sent
+        if self.out_touches.is_empty() {
+            touches.clear();
+            self.out_touches = touches;
+        }
     }
 }
 
 /// How far apart two instances of a font are on their variation axes (an axis one of them
 /// does not name counts as its full value).
-fn axis_distance(a: Option<&Vec<(u32, f32)>>, b: Option<&Vec<(u32, f32)>>) -> f32 {
-    let (a, b) = (a.map_or(&[][..], |v| v.as_slice()), b.map_or(&[][..], |v| v.as_slice()));
+fn axis_distance(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
     let value = |v: &[(u32, f32)], tag: u32| v.iter().find(|(t, _)| *t == tag).map(|(_, x)| *x);
     let mut d = 0.0;
     for &(tag, x) in a {
@@ -862,7 +912,11 @@ impl Rasterizer {
         self.settings.outline_rasterization_mode = mode;
     }
 
+    /// A field serves every size up to the smallest one made, so those sizes all ask for that one.
     pub fn rasterize_glyph(&mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
+        let dpxs_per_em = if font.has_glyph_raster_image(glyph_id, dpxs_per_em) { dpxs_per_em } else {
+            dpxs_per_em.max(self.settings.msdf_resolution.min_dpxs_per_em)
+        };
         let kind = match self.settings.outline_rasterization_mode {
             OutlineRasterizationMode::Sdf => wire::kind::SDF,
             OutlineRasterizationMode::Msdf => wire::kind::AUTO,
@@ -1123,6 +1177,81 @@ mod tests {
         assert!(asks_for(&client.take_outbox(), 53));
         client.on_ready(local, &[entry(53, 20.0, 63)]);
         assert_eq!(client.raster(&a, 53, 20.0, wire::kind::SDF, &settings).unwrap().atlas_kind, AtlasKind::Grayscale);
+    }
+
+    /// The host's "no room" is kept per size, found by the glyph alone: a live list that names the
+    /// glyph keeps every refused size of it asked for, and no other glyph's.
+    #[test]
+    fn a_retained_glyph_keeps_all_its_sizes_without_room_and_no_other_glyphs() {
+        let a = instance(0xB8, 400.0);
+        let mut client = GlyphClient::default();
+        let local = client.local_of(&a);
+        let no_room = |glyph, size| HalGlyphEntry { atlas_kind: wire::glyph::NO_ROOM, ..entry(glyph, size, 0) };
+        client.end_frame();
+        client.end_frame();
+        client.on_ready(local, &[no_room(60, 12.0), no_room(60, 24.0), no_room(61, 12.0)]);
+        client.on_ready(local, &[no_room(60, 12.0)]);
+        assert_eq!(client.no_room[&(local, 60, wire::kind::SDF)].len(), 2, "a size refused again is held once");
+        client.end_frame();
+        assert!(client.no_room.is_empty(), "glyphs nothing drew are forgotten at the touch");
+        client.on_ready(local, &[no_room(60, 12.0), no_room(60, 24.0), no_room(61, 12.0)]);
+        client.retained([local, 60, wire::kind::SDF]);
+        client.end_frame();
+        let mut asked: Vec<_> = client.take_outbox().requests.into_iter().flat_map(|r| r.2).collect();
+        asked.sort_by(|x, y| x.1.total_cmp(&y.1));
+        assert_eq!(asked, [(60, 12.0), (60, 24.0)], "both sizes of the shown glyph, not the unshown one");
+        // room for one size leaves the other refused
+        client.on_ready(local, &[entry(60, 12.0, 81)]);
+        assert!(!client.has_no_room(&(local, 60, wire::kind::SDF), 12.0f32.to_bits()));
+        assert!(client.has_no_room(&(local, 60, wire::kind::SDF), 24.0f32.to_bits()));
+        client.on_ready(local, &[entry(60, 24.0, 82)]);
+        assert!(client.no_room.is_empty(), "no empty list is left behind");
+    }
+
+    /// Local ids count up from 1 and index the opened fonts; 0 and ids never given out name none.
+    #[test]
+    fn local_ids_name_the_opened_fonts_and_nothing_else() {
+        let (a, b) = (instance(0xD1, 300.0), instance(0xD2, 700.0));
+        let mut client = GlyphClient::default();
+        assert_eq!((client.local_of(&a), client.local_of(&b), client.local_of(&a)), (1, 2, 1));
+        assert_eq!(client.fonts_open(), 2);
+        assert_eq!(client.fonts[0].group, client.fonts[1].group, "two instances of one file");
+        assert_ne!(client.fonts[0].coords, client.fonts[1].coords);
+        for unknown in [0, 3, u32::MAX] {
+            assert!(client.local_font(unknown).is_none());
+            client.on_opened(unknown, wire::font_status::BAD);
+            assert!(matches!(client.lookup_local(unknown, 5, 20.0, wire::kind::SDF), Lookup::Pending));
+        }
+        client.on_opened(2, wire::font_status::MISSING);
+        assert!(matches!(client.lookup(&b, 5, 20.0, wire::kind::SDF), Lookup::Empty), "a font that didn't open draws nothing");
+        assert!(matches!(client.lookup(&a, 5, 20.0, wire::kind::SDF), Lookup::Pending), "the other still draws");
+    }
+
+    /// The touch list goes out with the outbox and comes back with `recycle`, so a sweep reuses
+    /// its storage, and a recycled outbox never drops touches made since it was taken.
+    #[test]
+    fn the_touch_list_reuses_its_storage() {
+        let a = instance(0xB9, 400.0);
+        let mut client = GlyphClient::default();
+        let local = client.local_of(&a);
+        client.on_ready(local, &[entry(70, 18.0, 91), entry(71, 18.0, 92)]);
+        let touch = |client: &mut GlyphClient| {
+            client.retained([local, 70, wire::kind::SDF]);
+            client.touch_soon = true;
+            client.end_frame();
+        };
+        touch(&mut client);
+        let first = client.take_outbox();
+        assert_eq!(first.touches, [(91, 1), (92, 1)]);
+        let storage = first.touches.as_ptr();
+        client.recycle(first);
+        assert!(client.out_touches.is_empty(), "a recycled list isn't sent again");
+        touch(&mut client);
+        let second = client.take_outbox();
+        assert_eq!((second.touches.as_slice(), second.touches.as_ptr()), (&[(91, 1)][..], storage));
+        touch(&mut client);
+        client.recycle(second);
+        assert_eq!(client.out_touches, [(91, 1)], "touches not sent yet stay");
     }
 
     /// Once the multi-channel field replaces a glyph's plain one, nothing names the plain field's

@@ -657,7 +657,7 @@ impl CodeView {
             .min((rect.size.x - 24.0).max(120.0));
             bar_walk.width = Size::Fixed(width);
             bar_walk.abs_pos = Some(dvec2(right - width, top));
-            cx.widget_tree_insert_child(self.uid, live_id!(goto_bar), self.goto_bar.clone());
+            cx.widget_tree_insert_child(self.uid, id!(goto_bar), self.goto_bar.clone());
             let _ = self.goto_bar.draw_walk(cx, scope, bar_walk);
             if std::mem::take(&mut self.goto.focus_pending) {
                 if let Some(mut input) = self.goto_bar.text_input(cx, ids!(line)).borrow_mut() {
@@ -675,7 +675,7 @@ impl CodeView {
             .min((rect.size.x - 24.0).max(120.0));
             bar_walk.width = Size::Fixed(width);
             bar_walk.abs_pos = Some(dvec2(right - width, top));
-            cx.widget_tree_insert_child(self.uid, live_id!(find_bar), self.find_bar.clone());
+            cx.widget_tree_insert_child(self.uid, id!(find_bar), self.find_bar.clone());
             let _ = self.find_bar.draw_walk(cx, scope, bar_walk);
             if std::mem::take(&mut self.find.focus_pending) {
                 if let Some(mut input) = self.find_bar.text_input(cx, ids!(query)).borrow_mut() {
@@ -686,7 +686,7 @@ impl CodeView {
         } else {
             let mut open_walk = self.find_open.walk(cx);
             open_walk.abs_pos = Some(dvec2(right - 22.0, top));
-            cx.widget_tree_insert_child(self.uid, live_id!(find_open), self.find_open.clone());
+            cx.widget_tree_insert_child(self.uid, id!(find_open), self.find_open.clone());
             let _ = self.find_open.draw_walk(cx, scope, open_walk);
         }
         list.end(cx);

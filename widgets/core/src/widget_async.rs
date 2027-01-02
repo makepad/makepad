@@ -1850,7 +1850,7 @@ fn register_ui_handle(vm: &mut ScriptVm) {
                 )
             };
 
-            if prop == live_id!(root) {
+            if prop == id!(root) {
                 let root_uid = match confine_root {
                     Some(root_uid) => root_uid,
                     None => vm.with_cx(|cx| cx.widget_tree().root_uid()),
@@ -2396,7 +2396,7 @@ mod isolate_entry_tests {
         });
         let (before, by_host_before) = (button(&mut cx, vm_id), button(&mut cx, by_host));
         cx.with_script_vm_id(vm_id, |vm| {
-            vm.keep_for_reload(live_id!(probe), |vm| RUNS.with(|runs| {
+            vm.keep_for_reload(id!(probe), |vm| RUNS.with(|runs| {
                 let (n, in_reload) = runs.get();
                 runs.set((n + 1, in_reload + vm.is_reload() as u32));
             }));
@@ -2586,15 +2586,15 @@ mod isolate_tests {
 "#;
 
     fn item_list_children(cx: &Cx, host: &WidgetRef) -> usize {
-        let w = host.widget(cx, &[live_id!(splash), live_id!(item_list)]);
+        let w = host.widget(cx, &[id!(splash), id!(item_list)]);
         w.borrow::<View>()
             .map(|v| v.children.len())
             .unwrap_or(usize::MAX)
     }
 
     fn render_cycle(cx: &mut Cx, host: &WidgetRef, json: &'static str) -> usize {
-        let splash = host.widget(cx, &[live_id!(splash)]);
-        let item_list = host.widget(cx, &[live_id!(splash), live_id!(item_list)]);
+        let splash = host.widget(cx, &[id!(splash)]);
+        let item_list = host.widget(cx, &[id!(splash), id!(item_list)]);
         render_cycle_no_heal(cx, &splash, &item_list, json)
     }
 
@@ -2610,7 +2610,7 @@ mod isolate_tests {
         let called = splash
             .borrow_mut::<Splash>()
             .expect("splash widget")
-            .call_script_fn(cx, live_id!(load), &[]);
+            .call_script_fn(cx, id!(load), &[]);
         assert!(called, "load() not found in body scope");
         pump_widget_async(cx);
         let reqs = crate::splash_host::take_splash_host_requests();
@@ -2796,28 +2796,28 @@ mod isolate_tests {
         // run 1: request made, ANSWERED, but force-stopped BEFORE the pump
         // (paused callback thread + queued ui calls die with the isolate)
         let host = cx.with_vm(|vm| WidgetRef::script_from_value(vm, template.as_object().into()));
-        cx.widget_tree_insert_child_deep(pane_uid, live_id!(apphost), host.clone());
-        host.widget(&cx, &[live_id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("force-stop-host".into()));
-        host.widget(&cx, &[live_id!(splash)]).set_text(&mut cx, BODY);
+        cx.widget_tree_insert_child_deep(pane_uid, id!(apphost), host.clone());
+        host.widget(&cx, &[id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("force-stop-host".into()));
+        host.widget(&cx, &[id!(splash)]).set_text(&mut cx, BODY);
         let hk1 = host
-            .widget(&cx, &[live_id!(splash)])
+            .widget(&cx, &[id!(splash)])
             .borrow_mut::<Splash>()
             .unwrap()
             .isolate_heap_key(&mut cx)
             .unwrap();
-        let _ = host.widget(&cx, &[live_id!(splash), live_id!(item_list)]);
+        let _ = host.widget(&cx, &[id!(splash), id!(item_list)]);
         assert!(host
-            .widget(&cx, &[live_id!(splash)])
+            .widget(&cx, &[id!(splash)])
             .borrow_mut::<Splash>()
             .unwrap()
-            .call_script_fn(&mut cx, live_id!(load), &[]));
+            .call_script_fn(&mut cx, id!(load), &[]));
         pump_widget_async(&mut cx);
         // a second request left UNANSWERED at force stop
         assert!(host
-            .widget(&cx, &[live_id!(splash)])
+            .widget(&cx, &[id!(splash)])
             .borrow_mut::<Splash>()
             .unwrap()
-            .call_script_fn(&mut cx, live_id!(load), &[]));
+            .call_script_fn(&mut cx, id!(load), &[]));
         pump_widget_async(&mut cx);
         let reqs = crate::splash_host::take_splash_host_requests();
         assert_eq!(reqs.len(), 2);
@@ -2835,11 +2835,11 @@ mod isolate_tests {
 
         // run 2
         let host2 = cx.with_vm(|vm| WidgetRef::script_from_value(vm, template.as_object().into()));
-        cx.widget_tree_insert_child_deep(pane_uid, live_id!(apphost), host2.clone());
-        host2.widget(&cx, &[live_id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("force-stop-host".into()));
-        host2.widget(&cx, &[live_id!(splash)]).set_text(&mut cx, BODY);
+        cx.widget_tree_insert_child_deep(pane_uid, id!(apphost), host2.clone());
+        host2.widget(&cx, &[id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("force-stop-host".into()));
+        host2.widget(&cx, &[id!(splash)]).set_text(&mut cx, BODY);
         let hk2 = host2
-            .widget(&cx, &[live_id!(splash)])
+            .widget(&cx, &[id!(splash)])
             .borrow_mut::<Splash>()
             .unwrap()
             .isolate_heap_key(&mut cx)
@@ -2906,9 +2906,9 @@ mod isolate_tests {
         let pane_uid = pane.widget_uid();
 
         let host = cx.with_vm(|vm| WidgetRef::script_from_value(vm, template.as_object().into()));
-        cx.widget_tree_insert_child_deep(pane_uid, live_id!(apphost), host.clone());
-        host.widget(&cx, &[live_id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("pane-refresh-host".into()));
-        host.widget(&cx, &[live_id!(splash)]).set_text(&mut cx, BODY);
+        cx.widget_tree_insert_child_deep(pane_uid, id!(apphost), host.clone());
+        host.widget(&cx, &[id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("pane-refresh-host".into()));
+        host.widget(&cx, &[id!(splash)]).set_text(&mut cx, BODY);
         let n = render_cycle(
             &mut cx,
             &host,
@@ -2917,12 +2917,12 @@ mod isolate_tests {
         eprintln!("### baseline children = {n}");
         assert_eq!(n, 1);
 
-        let splash = host.widget(&cx, &[live_id!(splash)]);
-        let item_list = host.widget(&cx, &[live_id!(splash), live_id!(item_list)]);
+        let splash = host.widget(&cx, &[id!(splash)]);
+        let item_list = host.widget(&cx, &[id!(splash), id!(item_list)]);
 
         let topdown0 = !cx
             .widget_tree()
-            .find_within(pane_uid, &[live_id!(splash), live_id!(item_list)])
+            .find_within(pane_uid, &[id!(splash), id!(item_list)])
             .is_empty();
         eprintln!("### before flush: top-down find from pane: {topdown0}");
 
@@ -2933,7 +2933,7 @@ mod isolate_tests {
         let in_graph = !cx.widget_tree().widget(splash.widget_uid()).is_empty();
         let topdown = !cx
             .widget_tree()
-            .find_within(pane_uid, &[live_id!(splash), live_id!(item_list)])
+            .find_within(pane_uid, &[id!(splash), id!(item_list)])
             .is_empty();
         eprintln!("### after flush: splash node in graph: {in_graph}, top-down find from pane: {topdown}");
 
@@ -2973,25 +2973,25 @@ mod isolate_tests {
         for run in 0..2 {
             let host =
                 cx.with_vm(|vm| WidgetRef::script_from_value(vm, template.as_object().into()));
-            cx.widget_tree_insert_child_deep(pane_uid, live_id!(apphost), host.clone());
-            host.widget(&cx, &[live_id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("second-render-host".into()));
-            host.widget(&cx, &[live_id!(splash)]).set_text(&mut cx, BODY);
+            cx.widget_tree_insert_child_deep(pane_uid, id!(apphost), host.clone());
+            host.widget(&cx, &[id!(splash)]).borrow_mut::<Splash>().unwrap().set_host_tag(&mut cx, Some("second-render-host".into()));
+            host.widget(&cx, &[id!(splash)]).set_text(&mut cx, BODY);
             let hk = host
-                .widget(&cx, &[live_id!(splash)])
+                .widget(&cx, &[id!(splash)])
                 .borrow_mut::<Splash>()
                 .unwrap()
                 .isolate_heap_key(&mut cx);
             eprintln!("### run {run}: heap_key {hk:?}");
             // warm the graph so the confined ui getter can resolve while the
             // Splash itself is mut-borrowed below
-            let warm = host.widget(&cx, &[live_id!(splash), live_id!(item_list)]);
+            let warm = host.widget(&cx, &[id!(splash), id!(item_list)]);
             assert!(!warm.is_empty(), "run {run}: item_list not found in tree");
             drop(warm);
             let called = host
-                .widget(&cx, &[live_id!(splash)])
+                .widget(&cx, &[id!(splash)])
                 .borrow_mut::<Splash>()
                 .expect("splash widget")
-                .call_script_fn(&mut cx, live_id!(load), &[]);
+                .call_script_fn(&mut cx, id!(load), &[]);
             assert!(called, "run {run}: load() not found in body scope");
             pump_widget_async(&mut cx);
             // the host drains and answers the bridge request, like robrix's broker
@@ -3060,14 +3060,14 @@ mod isolate_tests {
             WidgetRef::script_from_value(vm, v)
         });
         set_ui_root(&mut cx, &host);
-        let host_label = host.child(live_id!(label)).widget_uid();
+        let host_label = host.child(id!(label)).widget_uid();
         assert_ne!(host_label, WidgetUid(0), "the host has its own label");
-        host.widget(&cx, &[live_id!(splash)]).set_text(&mut cx, "label := Label{text: \"body\"}");
-        let body_label = host.widget(&cx, &[live_id!(splash), live_id!(label)]);
+        host.widget(&cx, &[id!(splash)]).set_text(&mut cx, "label := Label{text: \"body\"}");
+        let body_label = host.widget(&cx, &[id!(splash), id!(label)]);
         assert!(!body_label.is_empty(), "a path through the Splash reaches the body's label");
         assert_ne!(body_label.widget_uid(), host_label);
 
-        let mut found = host.widget(&cx, &[live_id!(label)]);
+        let mut found = host.widget(&cx, &[id!(label)]);
         assert_eq!(
             found.widget_uid(),
             host_label,
@@ -3850,7 +3850,7 @@ mod async_rooting_tests {
         for round in 0..3 {
             let rendered = cx.with_vm(|vm| {
                 let args = vm.new_object();
-                view.script_call(vm, live_id!(render), args.into())
+                view.script_call(vm, id!(render), args.into())
             });
             assert!(matches!(rendered, ScriptAsyncResult::Return(_)), "round {round}: {rendered:?}");
             // The paint loop's collection, before the pump delivers.

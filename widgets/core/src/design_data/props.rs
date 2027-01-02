@@ -99,7 +99,7 @@ pub enum EnumFmt {
 /// tuple, a named one -- and instances inherit it through the proto chain;
 /// the variant itself is the first bare id in that chain.
 pub fn enum_info(heap: &ScriptHeap, obj: ScriptObject) -> Option<(LiveId, LiveId)> {
-    let en = heap.value(obj, live_id!(__enum).into(), NoTrap).as_id()?;
+    let en = heap.value(obj, id!(__enum).into(), NoTrap).as_id()?;
     let mut ptr = obj;
     for _ in 0..8 {
         let proto = heap.proto(ptr);
@@ -126,9 +126,9 @@ pub fn fmt_enum(heap: &ScriptHeap, obj: ScriptObject, fmt: EnumFmt) -> Option<St
 
     // A relative size is a string in the person's head, not a struct.
     if var_name == "Rel" && (en_name == "Size" || en_name == "FitBound") {
-        let factor = heap.value(obj, live_id!(factor).into(), NoTrap).as_number();
+        let factor = heap.value(obj, id!(factor).into(), NoTrap).as_number();
         let base = heap
-            .value(obj, live_id!(base).into(), NoTrap)
+            .value(obj, id!(base).into(), NoTrap)
             .as_object()
             .and_then(|b| enum_info(heap, b))
             .map(|(_, v)| live_id_token(v));
@@ -174,7 +174,7 @@ pub fn fmt_enum(heap: &ScriptHeap, obj: ScriptObject, fmt: EnumFmt) -> Option<St
     // then the variant's defaults it did not set. Hidden keys stay hidden.
     let mut keys: Vec<LiveId> = Vec::new();
     collect_prop_keys(heap, obj, &mut keys);
-    keys.retain(|k| *k != live_id!(__enum) && !live_id_token(*k).starts_with('_'));
+    keys.retain(|k| *k != id!(__enum) && !live_id_token(*k).starts_with('_'));
     if keys.is_empty() {
         return Some(head); // bare
     }

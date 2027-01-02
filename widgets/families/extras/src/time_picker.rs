@@ -1181,7 +1181,7 @@ impl Widget for TimeField {
         // The well is drawn here rather than by a container, so nothing else
         // puts it in the tree; without this a host cannot reach the input
         // inside it at all.
-        cx.widget_tree_insert_child(self.uid, live_id!(well), self.well.clone());
+        cx.widget_tree_insert_child(self.uid, id!(well), self.well.clone());
         self.well.draw_walk(cx, scope, walk)
     }
 
@@ -1505,11 +1505,11 @@ impl Widget for TimePicker {
         // else puts them in the tree: without this a host could not reach
         // ids!(picker.hours) at all.
         let mut slots = vec![
-            (live_id!(hours), self.hours.clone()),
-            (live_id!(minutes), self.minutes.clone()),
+            (id!(hours), self.hours.clone()),
+            (id!(minutes), self.minutes.clone()),
         ];
         if self.hour12 {
-            slots.push((live_id!(meridiem), self.meridiem.clone()));
+            slots.push((id!(meridiem), self.meridiem.clone()));
         }
         for (name, slot) in slots {
             cx.widget_tree_insert_child(self.uid, name, slot.clone());

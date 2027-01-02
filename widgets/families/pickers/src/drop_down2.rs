@@ -1354,7 +1354,7 @@ impl Widget for DropDown2 {
             if let Event::FingerCancel(cancel) = event {
                 let pointer_matches = self.pointer.is_some_and(|gesture| {
                     let digit_id: DigitId = match gesture.pointer {
-                        PopupPointer::Mouse => live_id!(mouse).into(),
+                        PopupPointer::Mouse => id!(mouse).into(),
                         PopupPointer::Touch(uid) => live_id_num!(touch, uid).into(),
                     };
                     digit_id == cancel.digit_id

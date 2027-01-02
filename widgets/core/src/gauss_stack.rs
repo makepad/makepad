@@ -220,11 +220,11 @@ impl GaussStack {
     /// The whole scene texture, drawn at `rect` (a capture's scene back into
     /// the capture, at the capture's own window rect).
     pub(crate) fn draw_scene_at(&mut self, cx: &mut Cx2d, scene: &mut DrawGaussScene, rect: Rect) {
-        scene.draw_vars.set_uniform(cx, live_id!(source_offset), &[0.0, 0.0]);
-        scene.draw_vars.set_uniform(cx, live_id!(source_scale), &[1.0, 1.0]);
+        scene.draw_vars.set_uniform(cx, id!(source_offset), &[0.0, 0.0]);
+        scene.draw_vars.set_uniform(cx, id!(source_scale), &[1.0, 1.0]);
         // A render texture is stored top-left on every backend (the
         // platform's Y law), so the scene is sampled as stored.
-        scene.draw_vars.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
+        scene.draw_vars.set_uniform(cx, id!(source_y_flip), &[0.0]);
         scene.draw_vars.set_texture(0, &self.scene_texture);
         scene.draw_abs(cx, rect);
     }
@@ -238,7 +238,7 @@ impl GaussStack {
     ) {
         scene.draw_vars.set_uniform(
             cx,
-            live_id!(source_offset),
+            id!(source_offset),
             &[
                 (rect.pos.x / root_size.x) as f32,
                 (rect.pos.y / root_size.y) as f32,
@@ -246,7 +246,7 @@ impl GaussStack {
         );
         scene.draw_vars.set_uniform(
             cx,
-            live_id!(source_scale),
+            id!(source_scale),
             &[
                 (rect.size.x / root_size.x) as f32,
                 (rect.size.y / root_size.y) as f32,
@@ -255,7 +255,7 @@ impl GaussStack {
         let source_y_flip = 0.0;
         scene
             .draw_vars
-            .set_uniform(cx, live_id!(source_y_flip), &[source_y_flip]);
+            .set_uniform(cx, id!(source_y_flip), &[source_y_flip]);
         scene.draw_vars.set_texture(0, &self.scene_texture);
         scene.draw_abs(cx, rect);
     }

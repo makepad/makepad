@@ -686,7 +686,7 @@ impl Widget for RangeSlider {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_range) {
+        if method == id!(set_range) {
             if let Some(args_obj) = args.as_object() {
                 let start = vm.vec_value_trap(args_obj, 0).as_f64();
                 let end = vm.vec_value_trap(args_obj, 1).as_f64();
@@ -696,10 +696,10 @@ impl Widget for RangeSlider {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(start) {
+        if method == id!(start) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.start));
         }
-        if method == live_id!(end) {
+        if method == id!(end) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.end));
         }
         ScriptAsyncResult::MethodNotFound

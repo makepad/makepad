@@ -511,9 +511,9 @@ impl KineticView {
     }
 
     fn bind_picture(cx: &Cx, dv: &mut DrawVars, pp: &Picture, picture: Option<(u32, u32, f32)>) {
-        bind_named(cx, dv, live_id!(pic_tex), &pp.color);
+        bind_named(cx, dv, id!(pic_tex), &pp.color);
         let (w, h) = picture.map_or((1024.0, 256.0), |p| (p.0 as f32, p.1 as f32));
-        dv.set_uniform(cx, live_id!(k_pic), &[w, h, 0.0, 0.0]);
+        dv.set_uniform(cx, id!(k_pic), &[w, h, 0.0, 0.0]);
     }
 
     pub fn has_text(&self) -> bool {
@@ -530,20 +530,20 @@ impl KineticView {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn set_uniforms<D: std::ops::DerefMut<Target = DrawVars>>(values: &KitValues, dv: &mut D, cx: &Cx, s: &[f32; 7], p: [f32; 4], bands: [f32; 4], misc: [f32; 4], view: [f32; 4], text: [f32; 4], share: [f32; 4]) {
-        dv.set_uniform(cx, live_id!(k_share), &share);
+        dv.set_uniform(cx, id!(k_share), &share);
         for (k, name) in ["time", "beat", "phase", "pulse", "bar", "energy", "bpm"].iter().enumerate() {
             dv.set_uniform(cx, LiveId::from_str(name), &[s[k]]);
         }
-        dv.set_uniform(cx, live_id!(p), &p);
-        dv.set_uniform(cx, live_id!(bands), &bands);
+        dv.set_uniform(cx, id!(p), &p);
+        dv.set_uniform(cx, id!(bands), &bands);
         let c = &values.colors;
-        dv.set_uniform(cx, live_id!(col_bg), &[c[0].x, c[0].y, c[0].z, c[0].w]);
-        dv.set_uniform(cx, live_id!(col_a), &[c[1].x, c[1].y, c[1].z, c[1].w]);
-        dv.set_uniform(cx, live_id!(col_b), &[c[2].x, c[2].y, c[2].z, c[2].w]);
-        dv.set_uniform(cx, live_id!(col_c), &[c[3].x, c[3].y, c[3].z, c[3].w]);
-        dv.set_uniform(cx, live_id!(k_misc), &misc);
-        dv.set_uniform(cx, live_id!(k_text), &text);
-        dv.set_uniform(cx, live_id!(k_view), &view);
+        dv.set_uniform(cx, id!(col_bg), &[c[0].x, c[0].y, c[0].z, c[0].w]);
+        dv.set_uniform(cx, id!(col_a), &[c[1].x, c[1].y, c[1].z, c[1].w]);
+        dv.set_uniform(cx, id!(col_b), &[c[2].x, c[2].y, c[2].z, c[2].w]);
+        dv.set_uniform(cx, id!(col_c), &[c[3].x, c[3].y, c[3].z, c[3].w]);
+        dv.set_uniform(cx, id!(k_misc), &misc);
+        dv.set_uniform(cx, id!(k_text), &text);
+        dv.set_uniform(cx, id!(k_view), &view);
     }
 
     /// Animate and draw one frame into the target (`px` pixels); returns
@@ -773,7 +773,7 @@ impl KineticView {
             // the frame pass below binds the picture to the glyph draw; drawing INTO the
             // picture the draw must not sample it (Vulkan refused the draw: the title of a
             // `picture` kit was missing on Linux)
-            unbind_named(cx.cx, &mut self.draw.draw_vars, live_id!(pic_tex));
+            unbind_named(cx.cx, &mut self.draw.draw_vars, id!(pic_tex));
             calls += glyphs.draw(cx, &mut self.draw);
             pp.list.end(cx);
             cx.end_pass(&pp.pass);
@@ -812,9 +812,9 @@ impl KineticView {
             Self::bind_picture(cx.cx, &mut self.draw.draw_vars, pp, picture);
         }
         if let Some(t) = &self.curve.2 {
-            bind_named(cx.cx, &mut self.draw.draw_vars, live_id!(curve_tex), t);
+            bind_named(cx.cx, &mut self.draw.draw_vars, id!(curve_tex), t);
             let np = self.values.curve_points.unwrap_or(2) as f32;
-            self.draw.draw_vars.set_uniform(cx.cx, live_id!(k_curve), &[self.curve.3, np, 0.0, 0.0]);
+            self.draw.draw_vars.set_uniform(cx.cx, id!(k_curve), &[self.curve.3, np, 0.0, 0.0]);
         }
         if picture.is_none() {
             calls += glyphs.draw(cx, &mut self.draw);

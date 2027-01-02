@@ -278,13 +278,13 @@
         assert_eq!(grid.columns.len(), 4);
         assert_eq!(grid.rows.len(), 1);
         assert_eq!(grid.children.len(), 2);
-        assert_eq!(grid.children[0].0, live_id!(first));
+        assert_eq!(grid.children[0].0, id!(first));
         let child_walk = grid.children[0].1.walk(&mut cx);
         let cell = child_walk.cell.unwrap();
-        assert_eq!(cell.area, live_id!(hero));
+        assert_eq!(cell.area, id!(hero));
         assert_eq!(cell.col_span, 2);
         assert_eq!(cell.justify_self, Some(CellAlign::Center));
-        assert_eq!(grid.area_map[&live_id!(hero)].col_span, 2);
+        assert_eq!(grid.area_map[&id!(hero)].col_span, 2);
 
         cx.with_vm(|vm| {
             let invalid = vm.eval(script! {
@@ -333,13 +333,46 @@
             col_span: 2,
             row_span: 2,
         };
-        let mut occupancy = HashSet::new();
-        occupy(&mut occupancy, overlap);
-        occupy(&mut occupancy, overlap);
-        assert_eq!(occupancy.len(), 4);
+        let mut occupancy = Occupancy::default();
+        occupancy.occupy(overlap);
+        occupancy.occupy(overlap);
+        assert_eq!(taken(&occupancy), 4);
 
         let placed = auto_place(&mut occupancy, (3, 2), &[item(2, 1)], AutoFlow::Row);
         assert_eq!(placed, [Placement { col: 0, row: 2, col_span: 2, row_span: 1 }]);
+    }
+
+    /// How many cells `occupancy` holds.
+    fn taken(occupancy: &Occupancy) -> usize {
+        occupancy.rows.iter().map(|row| row.count_ones() as usize).sum::<usize>() + occupancy.far.len()
+    }
+
+    /// The first 64 columns are bits and the rest are a set; a span across the two is one span.
+    #[test]
+    fn occupancy_holds_spans_on_both_sides_of_the_bit_columns() {
+        let at = |col, row, col_span, row_span| Placement { col, row, col_span, row_span };
+        let mut occupancy = Occupancy::default();
+        occupancy.occupy(at(62, 1, 4, 2));
+        // A cell far out costs no rows of bits.
+        occupancy.occupy(at(1_000_000, 1_000_000, 1, 1));
+        assert_eq!((taken(&occupancy), occupancy.rows.len()), (9, 3));
+        for (col, row) in [(62, 1), (63, 2), (64, 1), (65, 2), (1_000_000, 1_000_000)] {
+            assert!(occupancy.contains((row, col)) && !occupancy.is_free(at(col, row, 1, 1)), "{col}, {row}");
+        }
+        for free in [at(61, 1, 1, 2), at(66, 1, 9, 2), at(0, 0, 200, 1), at(0, 3, 200, 9)] {
+            assert!(occupancy.is_free(free), "{free:?}");
+        }
+        assert!(!occupancy.contains((0, 62)) && !occupancy.contains((9, 9)));
+        assert!(!occupancy.is_free(at(0, 0, 63, 2)) && !occupancy.is_free(at(65, 0, 1, 2)));
+
+        occupancy.clear();
+        occupancy.occupy(at(0, 0, 64, 1));
+        assert_eq!((taken(&occupancy), occupancy.far.len()), (64, 0));
+
+        // Automatic placement in a grid wider than the bits goes on into the far columns.
+        occupancy.clear();
+        let placed = auto_place(&mut occupancy, (70, 1), &[item(63, 1), item(3, 1), item(5, 1), item(4, 1)], AutoFlow::Row);
+        assert_eq!(placed, [at(0, 0, 63, 1), at(63, 0, 3, 1), at(0, 1, 5, 1), at(66, 0, 4, 1)]);
     }
 
     fn item(col_span: usize, row_span: usize) -> AutoItem {
@@ -349,7 +382,7 @@
     /// Places `items` automatically, one after the other, as `prepare_placements` does once the
     /// explicit items hold their cells.
     fn auto_place(
-        occupancy: &mut HashSet<(usize, usize)>,
+        occupancy: &mut Occupancy,
         grid: (usize, usize),
         items: &[AutoItem],
         flow: AutoFlow,
@@ -359,7 +392,7 @@
             .iter()
             .map(|item| {
                 let placement = find_auto_placement(occupancy, grid, *item, flow, &mut cursor);
-                occupy(occupancy, placement);
+                occupancy.occupy(placement);
                 cursor.advance(occupancy, flow);
                 placement
             })
@@ -368,12 +401,12 @@
 
     #[test]
     fn row_and_column_auto_flow_are_stable() {
-        let mut occupancy = HashSet::new();
+        let mut occupancy = Occupancy::default();
         let placed = auto_place(&mut occupancy, (2, 2), &[item(1, 1), item(1, 1)], AutoFlow::Row);
         assert_eq!(placed.iter().map(|p| (p.col, p.row)).collect::<Vec<_>>(), [(0, 0), (1, 0)]);
 
         occupancy.clear();
-        occupy(&mut occupancy, placed[0]);
+        occupancy.occupy(placed[0]);
         let column = auto_place(&mut occupancy, (2, 2), &[item(1, 1)], AutoFlow::Column);
         assert_eq!((column[0].col, column[0].row), (0, 1));
     }
@@ -384,19 +417,19 @@
     /// item too wide for that hole goes below the span; implicit tracks grow to any count.
     #[test]
     fn placement_never_stops_past_the_old_caps() {
-        let mut occupancy = HashSet::new();
+        let mut occupancy = Occupancy::default();
         let placed = auto_place(&mut occupancy, (4, 1), &vec![item(1, 1); 66_000], AutoFlow::Row);
         assert_eq!(placed.last(), Some(&Placement { col: 3, row: 16_499, col_span: 1, row_span: 1 }));
-        assert_eq!(occupancy.len(), 66_000);
+        assert_eq!(taken(&occupancy), 66_000);
 
-        let mut occupancy = HashSet::new();
-        occupy(&mut occupancy, Placement { col: 0, row: 0, col_span: 1, row_span: 70_000 });
+        let mut occupancy = Occupancy::default();
+        occupancy.occupy(Placement { col: 0, row: 0, col_span: 1, row_span: 70_000 });
         let placed = auto_place(&mut occupancy, (2, 70_000), &[item(1, 1), item(2, 1)], AutoFlow::Row);
         assert_eq!(placed, [
             Placement { col: 1, row: 0, col_span: 1, row_span: 1 },
             Placement { col: 0, row: 70_000, col_span: 2, row_span: 1 },
         ]);
-        assert_eq!(occupancy.len(), 70_003);
+        assert_eq!(taken(&occupancy), 70_003);
 
         let mut tracks = Vec::new();
         append_implicit(&mut tracks, 5_000, 17.0);

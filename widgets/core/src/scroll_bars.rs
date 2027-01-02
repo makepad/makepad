@@ -324,7 +324,7 @@ impl ScrollBars {
     ) {
         if let Event::Trigger(te) = event {
             if let Some(triggers) = te.triggers.get(&self.area) {
-                if let Some(trigger) = triggers.iter().find(|t| t.id == live_id!(scroll_focus_nav))
+                if let Some(trigger) = triggers.iter().find(|t| t.id == id!(scroll_focus_nav))
                 {
                     let self_rect = self.area.rect(cx);
                     self.scroll_into_view(
@@ -343,7 +343,7 @@ impl ScrollBars {
         if self.has_drag_scrolling() {
             match event {
                 Event::MouseDown(e) if !e.handled.get().is_empty() => {
-                    cx.fingers.mark_press_as_held_outside(live_id!(mouse).into(), self.area);
+                    cx.fingers.mark_press_as_held_outside(id!(mouse).into(), self.area);
                 }
                 Event::TouchUpdate(e) => {
                     for touch in e.touches.iter().filter(|t| t.state == TouchState::Start && !t.handled.get().is_empty()) {
@@ -521,7 +521,7 @@ impl ScrollBars {
             || (is_y_caught && !self.scroll_bar_y.hide_keyboard_on_scroll)
         {
             match event {
-                Event::MouseDown(_) => cx.fingers.mark_press_as_keeping_key_focus(live_id!(mouse).into()),
+                Event::MouseDown(_) => cx.fingers.mark_press_as_keeping_key_focus(id!(mouse).into()),
                 Event::TouchUpdate(e) => {
                     for touch in e.touches.iter().filter(|t| is_press(t)) {
                         cx.fingers.mark_press_as_keeping_key_focus(live_id_num!(touch, touch.uid).into());

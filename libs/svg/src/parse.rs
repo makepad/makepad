@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Zero-dependency, iterative SVG 2 parser building unified `SvgDocument` trees.
+//! Iterative SVG 2 parser building unified `SvgDocument` trees.
 //! - Uses `crate::xml::parse_xml_arena` and `crate::css` (no `makepad-html` / `makepad-live-id`).
 //! - Hoists `<defs>` and `id="..."` targets from ANY nesting depth via `crate::parse_defs`.
 //! - Folds `<g>` nesting beyond `MAX_GROUP_DEPTH` iteratively (zero recursion, safe on 1 MiB stack).
@@ -15,7 +15,6 @@ use crate::values::{
     PreserveAspectRatio, SvgLen,
 };
 use crate::xml::{parse_xml_arena, XmlArena, MAX_XML_DEPTH, MAX_XML_NODES};
-use std::collections::HashMap;
 use std::fmt;
 
 /// Groups nest at most this deep in the tree; deeper groups fold into the group at this depth.
@@ -187,7 +186,7 @@ fn abs_svg_len(l: SvgLen) -> Option<f32> {
     }
 }
 
-pub(crate) fn parse_overflow_visible(props: &HashMap<String, String>) -> (bool, bool) {
+pub(crate) fn parse_overflow_visible(props: &SvgProps) -> (bool, bool) {
     let (mut vx, mut vy) = (false, false);
     if let Some(ov) = props.get("overflow") {
         let mut toks = ov.split_ascii_whitespace();

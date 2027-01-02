@@ -650,7 +650,7 @@ impl Widget for ItemGrid {
             }
             // Without this the design overlay cannot reach the layout, and
             // through it the rows: nothing else puts the slot in the tree.
-            cx.widget_tree_insert_child(self.uid, live_id!(grid), self.grid.clone());
+            cx.widget_tree_insert_child(self.uid, id!(grid), self.grid.clone());
             cx.begin_turtle(walk, self.layout);
             self.push_layout(cx);
             self.handed.clear();

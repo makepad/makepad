@@ -477,8 +477,8 @@ mod tests {
     #[test]
     fn the_written_order_is_the_deck_order() {
         assert_eq!(
-            order(&[None, Some(live_id!(outro)), None]),
-            vec![LiveId(0), live_id!(outro), LiveId(1)],
+            order(&[None, Some(id!(outro)), None]),
+            vec![LiveId(0), id!(outro), LiveId(1)],
             "a named slide keeps its name and does not spend a number"
         );
     }

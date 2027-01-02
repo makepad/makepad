@@ -1059,7 +1059,7 @@ impl Widget for ChatBubble {
             // Drawn here rather than by a container, so nothing else puts it
             // in the tree: without this a host could not reach ids!(avatar)
             // at all.
-            cx.widget_tree_insert_child(self.uid, live_id!(avatar), self.avatar.clone());
+            cx.widget_tree_insert_child(self.uid, id!(avatar), self.avatar.clone());
             let _ = self.avatar.draw_walk(
                 cx,
                 scope,
@@ -1367,7 +1367,7 @@ impl ChatList {
         if let Some((_, widget)) = self.rows.get(index) {
             return Some(widget.clone());
         }
-        let template = self.templates.get(&live_id!(bubble))?;
+        let template = self.templates.get(&id!(bubble))?;
         let value: ScriptValue = template.as_object().into();
         let widget = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         // A tree node under the list, so the design overlay can pick a

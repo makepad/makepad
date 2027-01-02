@@ -29,7 +29,6 @@
 //! this file is a rect, a box or a circle.
 
 use crate::{family_api::measure, makepad_derive_widget::*, makepad_draw::*, widget::*};
-use std::collections::{HashMap, HashSet};
 
 /// One node as a caller writes it. Nesting is the natural authoring form;
 /// `TreeModel` flattens it once so folding never walks a nested `Vec`.
@@ -79,7 +78,7 @@ pub struct TreeNode {
 pub struct TreeModel {
     nodes: Vec<TreeNode>,
     roots: Vec<usize>,
-    by_id: HashMap<LiveId, usize>,
+    by_id: FastHashMap<LiveId, usize>,
 }
 
 impl TreeModel {
@@ -113,7 +112,7 @@ impl TreeModel {
         // The node standing at each depth, so a line's parent is whatever is
         // on top after truncating to its own depth.
         let mut stack: Vec<usize> = Vec::new();
-        let mut occurrences = HashMap::new();
+        let mut occurrences = FastHashMap::default();
         for (line_no, line) in lines.iter().enumerate() {
             let label = line.trim();
             if label.is_empty() {
@@ -174,7 +173,7 @@ impl TreeModel {
     }
 
     /// Every node that has children, which is every node that can fold.
-    pub fn branch_ids(&self) -> HashSet<LiveId> {
+    pub fn branch_ids(&self) -> FastHashSet<LiveId> {
         self.nodes
             .iter()
             .filter(|node| !node.children.is_empty())
@@ -223,11 +222,11 @@ pub struct TreeRow {
 /// leaves the model and comes back keeps its fold — which is what a host
 /// re-handing a refreshed tree expects, and what an index-keyed fold state
 /// cannot do. A leaf is never expanded whatever the set says.
-pub fn visible_rows(model: &TreeModel, open: &HashSet<LiveId>) -> Vec<TreeRow> {
+pub fn visible_rows(model: &TreeModel, open: &FastHashSet<LiveId>) -> Vec<TreeRow> {
     fn walk(
         out: &mut Vec<TreeRow>,
         model: &TreeModel,
-        open: &HashSet<LiveId>,
+        open: &FastHashSet<LiveId>,
         node: usize,
         depth: usize,
     ) {
@@ -266,7 +265,7 @@ pub enum TreeTick {
 /// children every time it is asked for. That is the whole of why a parent
 /// can never disagree with its children, and why `cascade_tick` writes to
 /// the leaves rather than to the branch it was handed.
-pub fn tick_of(model: &TreeModel, ticked: &HashSet<LiveId>, node: usize) -> TreeTick {
+pub fn tick_of(model: &TreeModel, ticked: &FastHashSet<LiveId>, node: usize) -> TreeTick {
     let Some(tree_node) = model.node(node) else {
         return TreeTick::Off;
     };
@@ -299,7 +298,7 @@ pub fn tick_of(model: &TreeModel, ticked: &HashSet<LiveId>, node: usize) -> Tree
 /// one is the one a naive reader would find first.
 pub fn cascade_tick(
     model: &TreeModel,
-    ticked: &mut HashSet<LiveId>,
+    ticked: &mut FastHashSet<LiveId>,
     node: usize,
     on: bool,
 ) {
@@ -320,7 +319,7 @@ pub fn cascade_tick(
 }
 
 /// The ticked leaves, in document order.
-pub fn ticked_ids(model: &TreeModel, ticked: &HashSet<LiveId>) -> Vec<LiveId> {
+pub fn ticked_ids(model: &TreeModel, ticked: &FastHashSet<LiveId>) -> Vec<LiveId> {
     model
         .nodes()
         .iter()
@@ -352,7 +351,7 @@ pub fn selection_for_click(
     rows: &[TreeRow],
     index: usize,
     anchor: Option<usize>,
-    current: &HashSet<LiveId>,
+    current: &FastHashSet<LiveId>,
     gesture: TreeGesture,
 ) -> Vec<LiveId> {
     let Some(row) = rows.get(index) else {
@@ -362,8 +361,8 @@ pub fn selection_for_click(
         return Vec::new();
     };
 
-    let mut target: HashSet<LiveId> = match gesture {
-        TreeGesture::Replace => HashSet::new(),
+    let mut target: FastHashSet<LiveId> = match gesture {
+        TreeGesture::Replace => FastHashSet::default(),
         _ => current.clone(),
     };
     match gesture {
@@ -774,11 +773,11 @@ pub struct TreeView {
     #[rust]
     model: TreeModel,
     #[rust]
-    open: HashSet<LiveId>,
+    open: FastHashSet<LiveId>,
     #[rust]
-    ticked: HashSet<LiveId>,
+    ticked: FastHashSet<LiveId>,
     #[rust]
-    selected: HashSet<LiveId>,
+    selected: FastHashSet<LiveId>,
     /// Where the arrow keys are standing. Not the same as the selection: a
     /// shift-range has one focus and many selected rows.
     #[rust]
@@ -824,8 +823,8 @@ impl TreeView {
         } else {
             self.open.iter().copied().filter(|id| model.index_of(*id).is_some()).collect()
         };
-        let ticked: HashSet<LiveId> = self.ticked.iter().copied().filter(|id| model.index_of(*id).is_some()).collect();
-        let selected: HashSet<LiveId> =
+        let ticked: FastHashSet<LiveId> = self.ticked.iter().copied().filter(|id| model.index_of(*id).is_some()).collect();
+        let selected: FastHashSet<LiveId> =
             self.selected.iter().copied().filter(|id| model.index_of(*id).is_some()).collect();
         self.focus_id = self.focus_id.filter(|id| model.index_of(*id).is_some());
         self.anchor = self.anchor.filter(|id| model.index_of(*id).is_some());
@@ -1616,10 +1615,10 @@ mod tests {
             drop(tree);
             target.draw(&mut cx, &root, dvec2(240.0, 180.0));
             let mut tree = view.borrow_mut().unwrap();
-            assert_eq!(tree.selected, HashSet::from([keep]), "only the surviving branch keeps its selection");
+            assert_eq!(tree.selected, FastHashSet::from_iter([keep]), "only the surviving branch keeps its selection");
             assert_eq!(tree.tick_of_id(keep), TreeTick::On, "the surviving branch keeps its tick through its leaf");
             assert!(!tree.ticked.contains(&old_page), "the removed leaf's tick is discarded");
-            assert_eq!(tree.open, HashSet::from([keep]), "Keep stays open, Shut stays folded and Remove is discarded");
+            assert_eq!(tree.open, FastHashSet::from_iter([keep]), "Keep stays open, Shut stays folded and Remove is discarded");
             assert_eq!(tree.model.index_of(remove), None, "the removed branch's id no longer resolves");
             assert_eq!(part_key(&tree, &cx, "Keep"), old_key, "the surviving row publishes the same part key");
             assert_eq!(tree.model.nodes()[node(&tree.model, "Keep")].icon.as_deref(), Some("*"),
@@ -1636,7 +1635,7 @@ mod tests {
     #[test]
     fn a_shut_tree_is_its_roots() {
         let model = sample();
-        let rows = visible_rows(&model, &HashSet::new());
+        let rows = visible_rows(&model, &FastHashSet::default());
         assert_eq!(labels(&model, &rows), ["src", "docs"], "only the roots are visible");
         assert!(rows[0].has_children, "src has children whether or not it is open");
         assert!(!rows[0].expanded, "src starts folded");
@@ -1648,12 +1647,12 @@ mod tests {
     #[test]
     fn opening_a_branch_shows_one_level_not_the_subtree() {
         let model = sample();
-        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src"])));
+        let rows = visible_rows(&model, &FastHashSet::from_iter(ids(&model, ["src"])));
         assert_eq!(labels(&model, &rows), ["src", "ui", "main.rs", "docs"], "only direct children appear");
         assert_eq!(rows.iter().map(|row| row.depth).collect::<Vec<_>>(), vec![0, 1, 1, 0],
             "both children stand one level below src");
 
-        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src", "ui"])));
+        let rows = visible_rows(&model, &FastHashSet::from_iter(ids(&model, ["src", "ui"])));
         assert_eq!(labels(&model, &rows), ["src", "ui", "row.rs", "panel.rs", "main.rs", "docs"],
             "opening ui reveals its children in document order");
         assert_eq!(
@@ -1669,7 +1668,7 @@ mod tests {
     fn folding_a_branch_hides_its_whole_subtree_and_gives_it_back() {
         let model = sample();
         let [src, ui] = ids(&model, ["src", "ui"]);
-        let all = HashSet::from([src, ui]);
+        let all = FastHashSet::from_iter([src, ui]);
         let full = labels(&model, &visible_rows(&model, &all));
 
         let mut shut = all.clone();
@@ -1687,7 +1686,7 @@ mod tests {
     fn opening_a_leaf_or_a_stranger_does_nothing() {
         let model = sample();
         let [docs] = ids(&model, ["docs"]);
-        let open = HashSet::from([docs, LiveId(99)]);
+        let open = FastHashSet::from_iter([docs, LiveId(99)]);
         assert_eq!(labels(&model, &visible_rows(&model, &open)), ["src", "docs"],
             "a leaf and an absent id reveal no extra rows");
     }
@@ -1716,7 +1715,7 @@ mod tests {
     fn checking_a_parent_checks_every_leaf_under_it() {
         let model = sample();
         let src = node(&model, "src");
-        let mut ticked = HashSet::new();
+        let mut ticked = FastHashSet::default();
         cascade_tick(&model, &mut ticked, src, true);
 
         assert_eq!(ticked_ids(&model, &ticked), ids(&model, ["row.rs", "panel.rs", "main.rs"]),
@@ -1733,7 +1732,7 @@ mod tests {
     #[test]
     fn a_parent_whose_children_disagree_is_mixed() {
         let model = sample();
-        let mut ticked = HashSet::new();
+        let mut ticked = FastHashSet::default();
         cascade_tick(&model, &mut ticked, node(&model, "row.rs"), true);
 
         assert_eq!(tick_of(&model, &ticked, node(&model, "ui")), TreeTick::Mixed,
@@ -1759,7 +1758,7 @@ mod tests {
     #[test]
     fn unchecking_a_parent_clears_only_its_own_subtree() {
         let model = sample();
-        let mut ticked = HashSet::new();
+        let mut ticked = FastHashSet::default();
         cascade_tick(&model, &mut ticked, node(&model, "src"), true);
         cascade_tick(&model, &mut ticked, node(&model, "docs"), true);
         cascade_tick(&model, &mut ticked, node(&model, "ui"), false);
@@ -1773,7 +1772,7 @@ mod tests {
     #[test]
     fn a_branch_can_never_disagree_with_its_children() {
         let model = sample();
-        let ticked = HashSet::from(ids(&model, ["src", "ui"]));
+        let ticked = FastHashSet::from_iter(ids(&model, ["src", "ui"]));
         assert_eq!(tick_of(&model, &ticked, node(&model, "src")), TreeTick::Off,
             "ticks stored on branches cannot override their unticked leaves");
         assert!(ticked_ids(&model, &ticked).is_empty(), "branches are not leaves");
@@ -1784,8 +1783,8 @@ mod tests {
     #[test]
     fn a_click_replaces_a_range_extends_and_a_toggle_flips_one() {
         let model = sample();
-        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src", "ui"])));
-        let none = HashSet::new();
+        let rows = visible_rows(&model, &FastHashSet::from_iter(ids(&model, ["src", "ui"])));
+        let none = FastHashSet::default();
 
         assert_eq!(
             selection_for_click(&model, &rows, 2, None, &none, TreeGesture::Replace),
@@ -1796,7 +1795,7 @@ mod tests {
             ids(&model, ["ui", "row.rs", "panel.rs", "main.rs"]), "the range includes both endpoints"
         );
 
-        let one = HashSet::from(ids(&model, ["row.rs"]));
+        let one = FastHashSet::from_iter(ids(&model, ["row.rs"]));
         assert_eq!(
             selection_for_click(&model, &rows, 5, None, &one, TreeGesture::Toggle),
             ids(&model, ["row.rs", "docs"]), "toggling on a row keeps the earlier selection"
@@ -1813,8 +1812,8 @@ mod tests {
     #[test]
     fn a_selection_survives_being_folded_out_of_sight() {
         let model = sample();
-        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src"])));
-        let hidden = HashSet::from(ids(&model, ["row.rs"]));
+        let rows = visible_rows(&model, &FastHashSet::from_iter(ids(&model, ["src"])));
+        let hidden = FastHashSet::from_iter(ids(&model, ["row.rs"]));
         assert_eq!(
             selection_for_click(&model, &rows, 3, None, &hidden, TreeGesture::Toggle),
             ids(&model, ["row.rs", "docs"]), "selecting a visible row preserves the hidden selection"

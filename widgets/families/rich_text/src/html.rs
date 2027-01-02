@@ -165,6 +165,9 @@ script_mod! {
         inline_code_padding: theme.mspace_1
         inline_code_margin: theme.mspace_1
 
+        mark_color: theme.color_warning_container
+        mark_text_color: theme.color_on_warning_container
+
         sep_walk: Walk{
             width: Fill height: 4.
             margin: theme.mspace_v_1
@@ -240,6 +243,13 @@ pub struct Html {
     /// The character used to separate an ordered list's item number from the content.
     #[live]
     ol_separator: String,
+
+    /// The color behind the text of a `<mark>`.
+    #[live]
+    pub mark_color: Vec4f,
+    /// The color of the text of a `<mark>`; a link in one keeps its own.
+    #[live]
+    pub mark_text_color: Vec4f,
 
     /// The stack of list levels encountered so far, used to track nested lists.
     #[rust]
@@ -492,17 +502,17 @@ impl Html {
             match &node.nodes[i] {
                 HtmlNode::OpenTag { lc, .. } => {
                     let at = node.at(i);
-                    if *lc == live_id!(table) {
+                    if *lc == id!(table) {
                         i = at.end_index().unwrap_or(i + 1);
                         continue;
                     }
-                    if *lc == live_id!(tr) {
+                    if *lc == id!(tr) {
                         // A row that contributed no cells does not size the
                         // table; keep looking for one that does.
                         if count > 0 {
                             break;
                         }
-                    } else if *lc == live_id!(td) || *lc == live_id!(th) {
+                    } else if *lc == id!(td) || *lc == id!(th) {
                         count += 1;
                         i = at.end_index().unwrap_or(i + 1);
                         continue;
@@ -510,7 +520,7 @@ impl Html {
                 }
                 HtmlNode::CloseTag { lc, .. } => {
                     if count > 0
-                        && (*lc == live_id!(tr) || *lc == live_id!(thead) || *lc == live_id!(tbody))
+                        && (*lc == id!(tr) || *lc == id!(thead) || *lc == id!(tbody))
                     {
                         break;
                     }
@@ -531,6 +541,7 @@ impl Html {
         ol_markers: &Vec<OrderedListType>,
         ol_separator: &str,
         table_columns_cache: &mut HashMap<usize, usize>,
+        (mark_color, mark_text_color): (Vec4f, Vec4f),
     ) -> Option<LiveId> {
         fn open_header_tag(cx: &mut Cx2d, tf: &mut TextFlow, scale: f64) {
             tf.bold.push();
@@ -577,10 +588,10 @@ impl Html {
                 });
             }
             some_id!(ol) => {
-                let start_attr = node.find_attr_lc(live_id!(start));
+                let start_attr = node.find_attr_lc(id!(start));
                 let start: i32 = start_attr.and_then(|s| s.parse().ok()).unwrap_or(1);
 
-                let type_attr = node.find_attr_lc(live_id!(type));
+                let type_attr = node.find_attr_lc(id!(type));
                 let numbering_type = type_attr.and_then(OrderedListType::from_type_attribute);
 
                 list_stack.push(ListLevel {
@@ -602,12 +613,12 @@ impl Html {
                             .map(|m| Cow::Borrowed(m.as_str()))
                             .unwrap_or(Cow::Borrowed(BULLET)),
                         ListKind::Ordered => {
-                            let value_attr = node.find_attr_lc(live_id!(value));
+                            let value_attr = node.find_attr_lc(id!(value));
                             let value: i32 = value_attr
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(ll.li_count);
 
-                            let type_attr = node.find_attr_lc(live_id!(type));
+                            let type_attr = node.find_attr_lc(id!(type));
                             let numbering_type =
                                 type_attr.and_then(OrderedListType::from_type_attribute);
 
@@ -650,9 +661,9 @@ impl Html {
                 let mut i = node.index + 1;
                 while i < end {
                     if let HtmlNode::OpenTag { lc, .. } = &node.nodes[i] {
-                        if *lc == live_id!(th) || *lc == live_id!(td) || *lc == live_id!(table) {
-                            has_th |= *lc == live_id!(th);
-                            has_td |= *lc == live_id!(td);
+                        if *lc == id!(th) || *lc == id!(td) || *lc == id!(table) {
+                            has_th |= *lc == id!(th);
+                            has_td |= *lc == id!(td);
                             i = node.at(i).end_index().unwrap_or(i + 1);
                             continue;
                         }
@@ -697,6 +708,10 @@ impl Html {
                 }
                 Some(InlineStyleTag::Underline) => tf.underline.push(),
                 Some(InlineStyleTag::Strikethrough) => tf.strikethrough.push(),
+                Some(InlineStyleTag::Mark) => {
+                    tf.highlight_colors.push(Some(mark_color));
+                    tf.font_colors.push(mark_text_color);
+                }
                 None => return Some(x),
             },
             _ => (),
@@ -710,15 +725,15 @@ impl Html {
         // Every tag `handle_close_tag` has an arm for, minus the void ones
         // (`<br>`, `<hr>`, `<sep>`), which never carry a close tag.
         const TRACKED: &[LiveId] = &[
-            live_id!(h1), live_id!(h2), live_id!(h3),
-            live_id!(h4), live_id!(h5), live_id!(h6),
-            live_id!(b), live_id!(strong), live_id!(i), live_id!(em),
-            live_id!(p), live_id!(blockquote), live_id!(code), live_id!(pre),
-            live_id!(sub), live_id!(sup),
-            live_id!(ul), live_id!(ol), live_id!(li),
-            live_id!(u), live_id!(del), live_id!(s), live_id!(strike),
-            live_id!(table), live_id!(thead), live_id!(tbody),
-            live_id!(tr), live_id!(th), live_id!(td),
+            id!(h1), id!(h2), id!(h3),
+            id!(h4), id!(h5), id!(h6),
+            id!(b), id!(strong), id!(i), id!(em),
+            id!(p), id!(blockquote), id!(code), id!(pre),
+            id!(sub), id!(sup),
+            id!(ul), id!(ol), id!(li),
+            id!(u), id!(del), id!(s), id!(strike), id!(mark),
+            id!(table), id!(thead), id!(tbody),
+            id!(tr), id!(th), id!(td),
         ];
         TRACKED.contains(&lc)
     }
@@ -734,9 +749,9 @@ impl Html {
             let Some(element) = self.open_elements.pop() else {
                 break;
             };
-            if element.lc == live_id!(details) {
+            if element.lc == id!(details) {
                 self.pop_details_level(cx);
-            } else if element.lc == live_id!(summary) {
+            } else if element.lc == id!(summary) {
                 if let Some(summary) = self.open_summaries.pop() {
                     self.close_summary(cx, summary.owner);
                 }
@@ -812,6 +827,10 @@ impl Html {
                 }
                 Some(InlineStyleTag::Underline) => tf.underline.pop(),
                 Some(InlineStyleTag::Strikethrough) => tf.strikethrough.pop(),
+                Some(InlineStyleTag::Mark) => {
+                    tf.highlight_colors.pop();
+                    tf.font_colors.pop();
+                }
                 None => (),
             },
         }
@@ -963,7 +982,7 @@ impl Widget for Html {
             // handler, so <details> never falls through to handle_custom_widget
             // (which would jump_to_close and hide all content).
             if let Some(tag) = node.open_tag_lc() {
-                if tag == live_id!(details) {
+                if tag == id!(details) {
                     // Key by the node's stable doc index (a visit-order counter
                     // would renumber when a collapsed <details> hides nodes).
                     // Offset into the high bits to avoid colliding with the
@@ -972,7 +991,7 @@ impl Widget for Html {
                     // repeats one would make two `<details>` share a fold state.
                     let details_id =
                         LiveId(0xd37a_115_0000_0000u64.wrapping_add(node.index as u64));
-                    let initial_open = node.find_attr_lc(live_id!(open)).is_some();
+                    let initial_open = node.find_attr_lc(id!(open)).is_some();
                     self.details_stack.push(DetailsLevel {
                         id: details_id,
                         is_open: initial_open,
@@ -984,7 +1003,7 @@ impl Widget for Html {
                     // a level left behind would claim the next `<summary>`.
                     if node.close_index().is_none() {
                         self.open_elements.push(OpenElement {
-                            lc: live_id!(details),
+                            lc: id!(details),
                             until: node.end_index().unwrap_or(usize::MAX),
                         });
                     }
@@ -997,7 +1016,7 @@ impl Widget for Html {
                     node.walk();
                     continue;
                 }
-                if tag == live_id!(summary) {
+                if tag == id!(summary) {
                     if let Some(&DetailsLevel {
                         id: details_id,
                         is_open: initial_open,
@@ -1010,7 +1029,7 @@ impl Widget for Html {
                             cx,
                             &mut Scope::empty(),
                             details_id,
-                            live_id!(details_arrow),
+                            id!(details_arrow),
                         );
                         if let Some(fb_ref) = fb_ref {
                             // Read these before borrowing fb so we don't
@@ -1109,7 +1128,7 @@ impl Widget for Html {
                     // Likewise a `<summary>` with no `</summary>` of its own.
                     if node.close_index().is_none() {
                         self.open_elements.push(OpenElement {
-                            lc: live_id!(summary),
+                            lc: id!(summary),
                             until: node.end_index().unwrap_or(usize::MAX),
                         });
                     }
@@ -1120,7 +1139,7 @@ impl Widget for Html {
 
             // Intercept </summary> and </details> close tags.
             if let Some(close_tag) = node.close_tag_lc() {
-                if close_tag == live_id!(summary) {
+                if close_tag == id!(summary) {
                     // A `</summary>` with no `<summary>` has no tracker to pop.
                     let Some(summary) = self.open_summaries.pop() else {
                         node.walk();
@@ -1143,7 +1162,7 @@ impl Widget for Html {
                     node.walk();
                     continue;
                 }
-                if close_tag == live_id!(details) {
+                if close_tag == id!(details) {
                     // Only balance a `<details>` this draw opened.
                     if !self.details_stack.is_empty() {
                         self.pop_details_level(cx);
@@ -1170,6 +1189,7 @@ impl Widget for Html {
                 &self.ol_markers,
                 &self.ol_separator,
                 &mut self.table_columns_cache,
+                (self.mark_color, self.mark_text_color),
             ) {
                 Some(_) => {
                     node.index = handle_custom_widget(
@@ -1402,7 +1422,7 @@ impl ScriptHook for HtmlLink {
             let mut walker = doc.new_walker_with_index(scope.index() + 1);
             while let Some((lc, attr)) = walker.while_attr_lc() {
                 match lc {
-                    live_id!(href) => {
+                    id!(href) => {
                         self.url = attr.into();
                         break;
                     }
@@ -1797,7 +1817,7 @@ pub fn to_roman_numeral(mut count: i32) -> Option<String> {
 /// CSS precedence over presentational attributes. Defaults to left (0.0)
 /// when unspecified or unrecognized.
 fn cell_align_x(node: &HtmlWalker) -> f64 {
-    if let Some(style) = node.find_attr_lc(live_id!(style)) {
+    if let Some(style) = node.find_attr_lc(id!(style)) {
         for decl in style.split(';') {
             let Some((prop, value)) = decl.split_once(':') else {
                 continue;
@@ -1809,7 +1829,7 @@ fn cell_align_x(node: &HtmlWalker) -> f64 {
             }
         }
     }
-    if let Some(align) = node.find_attr_lc(live_id!(align)) {
+    if let Some(align) = node.find_attr_lc(id!(align)) {
         if let Some(x) = align_keyword_to_x(align) {
             return x;
         }
@@ -1843,18 +1863,20 @@ enum InlineStyleTag {
     Superscript,
     Underline,
     Strikethrough,
+    Mark,
 }
 
 impl InlineStyleTag {
     fn from_tag(lc: LiveId) -> Option<Self> {
         match lc {
-            live_id!(b) | live_id!(strong) => Some(Self::Bold),
-            live_id!(i) | live_id!(em) => Some(Self::Italic),
-            live_id!(code) => Some(Self::Code),
-            live_id!(sub) => Some(Self::Subscript),
-            live_id!(sup) => Some(Self::Superscript),
-            live_id!(u) => Some(Self::Underline),
-            live_id!(del) | live_id!(s) | live_id!(strike) => Some(Self::Strikethrough),
+            id!(b) | id!(strong) => Some(Self::Bold),
+            id!(i) | id!(em) => Some(Self::Italic),
+            id!(code) => Some(Self::Code),
+            id!(sub) => Some(Self::Subscript),
+            id!(sup) => Some(Self::Superscript),
+            id!(u) => Some(Self::Underline),
+            id!(del) | id!(s) | id!(strike) => Some(Self::Strikethrough),
+            id!(mark) => Some(Self::Mark),
             _ => None,
         }
     }
@@ -1914,13 +1936,13 @@ mod tests {
     fn first_details(doc: &HtmlDoc) -> usize {
         doc.nodes
             .iter()
-            .position(|node| matches!(node, HtmlNode::OpenTag { lc, .. } if *lc == live_id!(details)))
+            .position(|node| matches!(node, HtmlNode::OpenTag { lc, .. } if *lc == id!(details)))
             .expect("fixture must contain a <details> tag")
     }
 
     fn summary_close(doc: &HtmlDoc) -> HtmlWalker<'_> {
         let mut node = doc.new_walker();
-        while !node.done() && node.close_tag_lc() != Some(live_id!(summary)) {
+        while !node.done() && node.close_tag_lc() != Some(id!(summary)) {
             node.walk();
         }
         assert!(!node.done(), "fixture must contain a closing summary tag");
@@ -1973,7 +1995,7 @@ mod tests {
         );
         let mut node = summary_close(&doc);
         Html::skip_details_body(&mut node, first_details(&doc));
-        assert_eq!(node.close_tag_lc(), Some(live_id!(details)));
+        assert_eq!(node.close_tag_lc(), Some(id!(details)));
 
         let remaining_closures: Vec<_> = node.nodes[node.index..].iter().filter_map(|node| {
             match node {
@@ -1982,8 +2004,8 @@ mod tests {
             }
         }).collect();
         assert_eq!(remaining_closures, vec![
-            live_id!(details), live_id!(td), live_id!(td), live_id!(tr),
-            live_id!(td), live_id!(tr), live_id!(table), live_id!(p),
+            id!(details), id!(td), id!(td), id!(tr),
+            id!(td), id!(tr), id!(table), id!(p),
         ]);
         let mut remaining_text = String::new();
         while !node.done() {
@@ -2007,12 +2029,12 @@ mod tests {
             InternLiveId::No,
         );
         let outer_close = doc.nodes.iter().rposition(|node| {
-            matches!(node, HtmlNode::CloseTag { lc, .. } if *lc == live_id!(details))
+            matches!(node, HtmlNode::CloseTag { lc, .. } if *lc == id!(details))
         }).unwrap();
         let mut node = summary_close(&doc);
         Html::skip_details_body(&mut node, first_details(&doc));
         assert_eq!(node.index, outer_close);
-        assert_eq!(node.find_tag_text(live_id!(p)), Some("After details"));
+        assert_eq!(node.find_tag_text(id!(p)), Some("After details"));
     }
 
     #[test]

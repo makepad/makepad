@@ -10,6 +10,7 @@ use crate::document::{
 };
 use crate::filter::{parse_backdrop_filter_list, parse_filter_list};
 use crate::path::{FillRule, LineCap, LineJoin};
+use crate::scene::SvgProps;
 use crate::transform::{
     parse_rotate_prop, parse_scale_prop, parse_transform_box, parse_transform_origin,
     parse_translate_prop, TransformBox,
@@ -18,12 +19,11 @@ use crate::values::{
     parse_alpha, parse_clip_path_spec, parse_f32, parse_len, parse_paint_spec, parse_url_ref,
     LenContext, SvgLen,
 };
-use std::collections::HashMap;
 
 /// Applies cascaded property map onto a child style derived from `parent_style`.
 pub fn apply_props_to_style(
     parent_style: &SvgStyle,
-    props: &HashMap<String, String>,
+    props: &SvgProps,
     is_root: bool,
 ) -> SvgStyle {
     let mut style = parent_style.clone();
@@ -330,7 +330,7 @@ fn parse_paint_order(s: &str) -> PaintOrder {
     PaintOrder::Custom([order[0], order[1], order[2]])
 }
 
-fn parse_mask_ref(props: &HashMap<String, String>) -> Option<SvgMaskRef> {
+fn parse_mask_ref(props: &SvgProps) -> Option<SvgMaskRef> {
     let mask_raw = props.get("mask").map(|s| s.trim().to_owned());
     let mask_image = props.get("mask-image").map(|s| s.trim().to_owned());
     let has_any = mask_raw.as_deref().is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))

@@ -1768,7 +1768,7 @@ fn is_navigation_pick(cx: &mut Cx, uid: WidgetUid) -> bool {
             return true;
         }
         if HEADER_NAV.contains(&ty.as_str()) {
-            return child_name == Some(live_id!(header));
+            return child_name == Some(id!(header));
         }
         child_name = cx.widget_tree().name_of(u);
         cur = cx.widget_tree().parent_of(u);
@@ -2116,7 +2116,7 @@ pub fn window_intercept(
             }
             if !tweak_is_on() {
                 if let Some((_, tweaker)) = window_view.children.iter()
-                    .find(|(id, _)| *id == live_id!(tweaker))
+                    .find(|(id, _)| *id == id!(tweaker))
                 {
                     if let Some(mut tw) = tweaker.borrow_mut::<Tweaker>() {
                         tw.cancel_interactions(cx);
@@ -2145,12 +2145,12 @@ pub fn window_intercept(
         let body = window_view
             .children
             .iter()
-            .find(|(id, _)| *id == live_id!(body))
+            .find(|(id, _)| *id == id!(body))
             .map(|(_, widget)| widget.clone());
         let tweaker = window_view
             .children
             .iter()
-            .find(|(id, _)| *id == live_id!(tweaker))
+            .find(|(id, _)| *id == id!(tweaker))
             .map(|(_, widget)| widget.clone());
         if let (Some(body), Some(tweaker)) = (body, tweaker) {
             if let Some(mut tw) = tweaker.borrow_mut::<Tweaker>() {
@@ -2178,12 +2178,12 @@ pub fn window_intercept(
     let body = window_view
         .children
         .iter()
-        .find(|(id, _)| *id == live_id!(body))
+        .find(|(id, _)| *id == id!(body))
         .map(|(_, widget)| widget.clone());
     let tweaker = window_view
         .children
         .iter()
-        .find(|(id, _)| *id == live_id!(tweaker))
+        .find(|(id, _)| *id == id!(tweaker))
         .map(|(_, widget)| widget.clone());
     let (Some(body), Some(tweaker)) = (body, tweaker) else {
         return false;
@@ -2834,11 +2834,11 @@ pub fn window_intercept(
                         tw.sidebar.as_ref().map(|sidebar| {
                             if into_notes {
                                 sidebar
-                                    .child(live_id!(spec_col))
-                                    .child(live_id!(notes_box))
-                                    .child(live_id!(spec_notes))
+                                    .child(id!(spec_col))
+                                    .child(id!(notes_box))
+                                    .child(id!(spec_notes))
                             } else {
-                                sidebar.child(live_id!(prompt_row)).child(live_id!(prompt_field))
+                                sidebar.child(id!(prompt_row)).child(id!(prompt_field))
                             }
                         })
                     });
@@ -4570,14 +4570,14 @@ fn set_button_fill(cx: &mut Cx, btn: WidgetRef, selected: bool) {
     let flat: Vec4f = vec4(-1.0, -1.0, -1.0, -1.0);
     if let Some(mut btn) = btn.borrow_mut::<Button>() {
         set_face(cx, &mut btn, &[
-            (live_id!(color), base),
-            (live_id!(color_hover), hover),
-            (live_id!(color_down), down),
-            (live_id!(color_focus), base),
-            (live_id!(color_2), flat),
-            (live_id!(color_2_hover), flat),
-            (live_id!(color_2_down), flat),
-            (live_id!(color_2_focus), flat),
+            (id!(color), base),
+            (id!(color_hover), hover),
+            (id!(color_down), down),
+            (id!(color_focus), base),
+            (id!(color_2), flat),
+            (id!(color_2_hover), flat),
+            (id!(color_2_down), flat),
+            (id!(color_2_focus), flat),
         ]);
     }
 }
@@ -4619,14 +4619,14 @@ fn set_tab_fill(cx: &mut Cx, btn: WidgetRef, selected: bool) {
     };
     if let Some(mut btn) = btn.borrow_mut::<Button>() {
         set_face(cx, &mut btn, &[
-            (live_id!(color), base),
-            (live_id!(color_hover), hover),
-            (live_id!(color_down), down),
-            (live_id!(color_focus), base),
-            (live_id!(border_color), border),
-            (live_id!(border_color_hover), border),
-            (live_id!(border_color_down), border),
-            (live_id!(border_color_focus), border),
+            (id!(color), base),
+            (id!(color_hover), hover),
+            (id!(color_down), down),
+            (id!(color_focus), base),
+            (id!(border_color), border),
+            (id!(border_color_hover), border),
+            (id!(border_color_down), border),
+            (id!(border_color_focus), border),
         ]);
         btn.draw_text.color = ink;
         btn.draw_icon.color = ink;
@@ -5002,7 +5002,7 @@ fn type_siblings(cx: &mut Cx, widget: &WidgetRef, confine: u64) -> Vec<WidgetRef
             .widget_tree()
             .path_to(WidgetUid(row.uid))
             .iter()
-            .any(|id| *id == live_id!(tweaker));
+            .any(|id| *id == id!(tweaker));
         if in_tweaker {
             continue;
         }
@@ -5516,658 +5516,23 @@ pub fn tweak_callback(
         return design_remote(cx, design_op, args);
     }
     match op {
-        "toggle" => {
-            let on = match arg(args, &["on"]) {
-                Some(value) => !matches!(value, "0" | "false" | "off" | "no"),
-                None => !tweak_is_on(),
-            };
-            if let Some(annotate) = arg(args, &["annotate", "draw"]) {
-                session().lock().unwrap().annotate =
-                    !matches!(annotate, "0" | "false" | "off" | "no");
-            }
-            set_tweak_on(cx, on);
-            let annotate = session().lock().unwrap().annotate;
-            Ok(format!(
-                "{{\"on\":{},\"annotate\":{}}}",
-                if on { 1 } else { 0 },
-                if annotate { 1 } else { 0 }
-            ))
-        }
+        "toggle" => op_toggle(cx, args),
         // TEMP DEBUG RIG (do not commit): /tweak/op?op=perf — enable the
         // perf monitor and dump ring averages for framerate diagnosis.
-        "perf" => {
-            if !cx.perf_monitor.enabled() {
-                cx.perf_monitor.set_enabled(true);
-                return Ok("{\"enabled\":1,\"note\":\"call again for data\"}".to_string());
-            }
-            let mut frames = Vec::new();
-            cx.perf_monitor.read(&mut frames);
-            let live: Vec<_> = frames.iter().filter(|f| f.gap_ms > 0.0).collect();
-            let n = live.len().max(1) as f32;
-            let avg_gap: f32 = live.iter().map(|f| f.gap_ms).sum::<f32>() / n;
-            let max_gap: f32 = live.iter().map(|f| f.gap_ms).fold(0.0, f32::max);
-            let mut sorted: Vec<f32> = live.iter().map(|f| f.gap_ms).collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let p95 = sorted.get(sorted.len().saturating_sub(1) * 95 / 100).copied().unwrap_or(0.0);
-            let mut out = format!(
-                "{{\"frames_painted\":{},\"ring_frames\":{},\"gap_avg_ms\":{:.2},\"gap_p95_ms\":{:.2},\"gap_max_ms\":{:.2},\"channels\":{{",
-                cx.perf_monitor.frames_painted(), live.len(), avg_gap, p95, max_gap
-            );
-            let names: Vec<String> = cx.perf_monitor.channels().iter().map(|c| c.name.clone()).collect();
-            for (i, name) in names.iter().enumerate() {
-                if i > 0 { out.push(','); }
-                let avg_us: f32 = live.iter().map(|f| f.channel_us[i] as f32).sum::<f32>() / n;
-                let max_us = live.iter().map(|f| f.channel_us[i]).max().unwrap_or(0);
-                out.push_str(&format!("{}:{{\"avg_us\":{:.0},\"max_us\":{}}}", json_str(name), avg_us, max_us));
-            }
-            let ts = cx.widget_tree().stats();
-            out.push_str(&format!(
-                "}},\"tree\":{{\"lookups\":{},\"misses\":{},\"walk_nodes\":{},\"invalidations\":{},\"stores_skipped\":{}}}}}",
-                ts.lookups, ts.cache_misses, ts.walk_nodes, ts.invalidations, ts.stores_skipped
-            ));
-            Ok(out)
-        }
-        "state" => {
-            let (pinned, hover, diff, strokes) = {
-                let s = session().lock().unwrap();
-                (
-                    s.pinned.clone(),
-                    s.hover.clone(),
-                    s.diff.clone(),
-                    s.strokes.clone(),
-                )
-            };
-            let mut out = format!("{{\"on\":{}", if tweak_is_on() { 1 } else { 0 });
-            if let Some(r) = session().lock().unwrap().popup {
-                out.push_str(&format!(",\"popup\":[{},{},{},{}]", r.pos.x, r.pos.y, r.size.x, r.size.y));
-            }
-            if let Some(pick) = &pinned {
-                out.push_str(",\"sel\":");
-                out.push_str(&pick_json(pick));
-                // "ref" is the EXACT reference: the indexed path, where every
-                // anonymous node carries its position. `path` renders those
-                // as a bare `-`, so a run of unnamed containers reads the same
-                // for all of them; `ref` is the one to quote and to feed back
-                // to /tweak/apply, and it is what a note is keyed by.
-                out.push_str(&format!(",\"ref\":{}", json_str(&indexed_path(cx, pick.uid))));
-                // Resolve by UID first: paths with anonymous numeric
-                // segments (a list item's `demos.1` Slider) do not
-                // round-trip through the path finder, but the uid is
-                // always exact for the pinned selection.
-                let widget = {
-                    let by_uid = cx.widget_tree().widget(WidgetUid(pick.uid));
-                    if by_uid.is_empty() {
-                        resolve_widget_by_path(cx, &pick.path).ok()
-                    } else {
-                        Some(by_uid)
-                    }
-                };
-                if let Some(widget) = widget {
-                    out.push_str(",\"props\":[");
-                    for (index, (name, value, is_set)) in
-                        reflect_flat(cx, &widget).into_iter().enumerate()
-                    {
-                        if index > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&format!(
-                            "{{\"n\":{},\"v\":{}{}}}",
-                            json_str(&name),
-                            json_str(&value),
-                            if is_set { ",\"set\":1" } else { "" }
-                        ));
-                    }
-                    out.push(']');
-                    out.push_str(",\"cascade\":[");
-                    for (index, lvl) in cascade_levels(cx, &widget).iter().enumerate() {
-                        if index > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&format!(
-                            "{{\"loc\":{},\"file\":{},\"line\":{}",
-                            json_str(&lvl.loc),
-                            json_str(&lvl.file),
-                            lvl.line
-                        ));
-                        if let Some(doc) = &lvl.doc {
-                            out.push_str(&format!(",\"doc\":{}", json_str(doc)));
-                        }
-                        if !lvl.field_docs.is_empty() {
-                            out.push_str(",\"fields\":{");
-                            for (j, (field, doc)) in lvl.field_docs.iter().enumerate() {
-                                if j > 0 {
-                                    out.push(',');
-                                }
-                                out.push_str(&format!(
-                                    "{}:{}",
-                                    json_str(field),
-                                    json_str(doc)
-                                ));
-                            }
-                            out.push('}');
-                        }
-                        out.push_str(",\"sets\":[");
-                        for (j, (name, _)) in lvl.sets.iter().enumerate() {
-                            if j > 0 {
-                                out.push(',');
-                            }
-                            out.push_str(&json_str(name));
-                        }
-                        out.push(']');
-                        let over: Vec<&String> = lvl
-                            .sets
-                            .iter()
-                            .filter(|(_, overridden)| *overridden)
-                            .map(|(name, _)| name)
-                            .collect();
-                        if !over.is_empty() {
-                            out.push_str(",\"over\":[");
-                            for (j, name) in over.iter().enumerate() {
-                                if j > 0 {
-                                    out.push(',');
-                                }
-                                out.push_str(&json_str(name));
-                            }
-                            out.push(']');
-                        }
-                        out.push('}');
-                    }
-                    out.push(']');
-                }
-            }
-            {
-                // Written and waiting, on purpose: NOT requests. An agent
-                // sees them so it knows something is being composed, and
-                // acts only when they arrive as asks.
-                let outbox = session().lock().unwrap().outbox.clone();
-                if !outbox.is_empty() {
-                    out.push_str(",\"queued\":[");
-                    for (i, item) in outbox.iter().enumerate() {
-                        let (path, text) = (&item.path, &item.text);
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&format!(
-                            "{{\"path\":{},\"text\":{}}}",
-                            json_str(path),
-                            json_str(text)
-                        ));
-                    }
-                    out.push(']');
-                }
-            }
-            {
-                // Both under one lock: a dock ask's `do` names the widget by
-                // the rename that stands for it.
-                let (renames, converts) = {
-                    let mut s = session().lock().unwrap();
-                    s.load_renames();
-                    s.load_converts();
-                    (s.renames.clone(), s.converts.clone())
-                };
-                if !renames.is_empty() {
-                    out.push_str(",\"renames\":[");
-                    for (i, rename) in renames.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&format!(
-                            "{{\"ref\":{},\"from\":{},\"to\":{}}}",
-                            json_str(&rename.reference),
-                            json_str(&rename.from),
-                            json_str(&rename.to)
-                        ));
-                    }
-                    out.push(']');
-                }
-                if !converts.is_empty() {
-                    out.push_str(",\"converts\":");
-                    out.push_str(&converts_json(&converts, &renames));
-                }
-            }
-            if let Some(pick) = &hover {
-                out.push_str(",\"hover\":");
-                out.push_str(&pick_json(pick));
-            }
-            {
-                let notes = {
-                    // Pinned notes are part of the state whether or not a
-                    // card has been opened this run.
-                    let mut s = session().lock().unwrap();
-                    s.load_notes();
-                    s.notes.clone()
-                };
-                if !notes.is_empty() {
-                    out.push_str(",\"notes\":[");
-                    for (i, note) in notes.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        let mentions = note_mentions(&note.path, &note.text);
-                        let mentions = if mentions.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                ",\"mentions\":[{}]",
-                                mentions
-                                    .iter()
-                                    .map(|m| json_str(m))
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            )
-                        };
-                        out.push_str(&format!(
-                            "{{\"path\":{},\"text\":{}{}{}{}}}",
-                            json_str(&note.path),
-                            json_str(&note.text),
-                            // A rule is not a note: an agent reading this
-                            // must be able to tell what it may not break
-                            // from what it is merely told.
-                            if note.rules.trim().is_empty() {
-                                String::new()
-                            } else {
-                                format!(",\"rules\":{}", json_str(&note.rules))
-                            },
-                            mentions,
-                            // "ask": the human pressed Ctrl+Enter / the
-                            // sparkle on this note — act on it, do not just
-                            // read it. The count rises with every send.
-                            if note.sent > 0 { format!(",\"ask\":{}", note.sent) } else { String::new() },
-                        ));
-                    }
-                    out.push(']');
-                }
-            }
-            {
-                // The app-wide rules ride alongside the notes, so a standing
-                // rule is readable without the app running and without
-                // guessing which widget it might have been attached to.
-                let rules = {
-                    let mut s = session().lock().unwrap();
-                    s.load_app_rules();
-                    s.app_rules.clone()
-                };
-                if !rules.trim().is_empty() {
-                    out.push_str(&format!(",\"app_rules\":{}", json_str(&rules)));
-                }
-            }
-            {
-                let vibes = session().lock().unwrap().vibes.clone();
-                if !vibes.is_empty() {
-                    out.push_str(",\"vibe\":[");
-                    for (i, (vpath, vlayer, vprompt, vfns)) in vibes.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&format!(
-                            "{{\"path\":{},\"layer\":{},\"prompt\":{},\"fns\":{}}}",
-                            json_str(vpath),
-                            json_str(vlayer),
-                            json_str(vprompt),
-                            json_str(vfns)
-                        ));
-                    }
-                    out.push(']');
-                }
-            }
-            out.push_str(",\"diff\":");
-            out.push_str(&diff_json(&diff));
-            out.push_str(",\"ann\":");
-            out.push_str(&strokes_json(&strokes));
-            // The repaint counter, read WITHOUT causing a frame: two reads
-            // apart in time tell whether the window animates on its own
-            // (a shader that reads draw_pass.time keeps every live pass
-            // repainting — the platform's time repaint, the spinner's too).
-            out.push_str(&format!(",\"f\":{}", cx.repaint_id()));
-            out.push_str(&format!(",\"shaders\":{}", cx.draw_shaders.shaders.len()));
-            // Memory, by owner. Two reads apart in time say which of these
-            // grows with the process: the script heap and what roots it, the
-            // draw lists, the text caches, the process itself. The `census`
-            // and `reach` ops go further when one of them does.
-            {
-                let (heap, live, bodies, roots) = cx.with_vm(|vm| {
-                    (vm.heap().objects_len(), vm.heap().gc_live_len(), vm.body_count(), vm.heap().root_counts())
-                });
-                let (threads, paused, foot) = cx.with_vm(|vm| {
-                    let n = vm.thread_count();
-                    let mut foot = [0usize; 5];
-                    let mut paused = 0usize;
-                    for i in 0..n {
-                        if let Some((f, is_paused)) = vm.thread_footprint(i) {
-                            for k in 0..5 {
-                                foot[k] += f[k];
-                            }
-                            if is_paused {
-                                paused += 1;
-                            }
-                        }
-                    }
-                    (n, paused, foot)
-                });
-                out.push_str(&format!(
-                    ",\"threads\":{threads},\"paused\":{paused},\"stack\":{},\"slots\":{},\"scopes\":{},\"mes\":{},\"loops\":{}",
-                    foot[0], foot[1], foot[2], foot[3], foot[4]
-                ));
-                let lists = cx.draw_lists.id_iter().count();
-                let items: usize = cx.draw_lists.id_iter().map(|id| cx.draw_lists[id].draw_items.len()).sum();
-                let fonts = cx
-                    .get_global::<std::rc::Rc<std::cell::RefCell<crate::makepad_draw::text::fonts::Fonts>>>()
-                    .clone();
-                let fm = fonts.borrow().memory_bytes();
-                out.push_str(&format!(
-                    ",\"heap\":{heap},\"live\":{live},\"bodies\":{bodies},\"lists\":{lists},\"items\":{items},\"atlas_kb\":{},\"layout_kb\":{},\"private_kb\":{},\"types\":{},\"defaults\":{},\"pods\":{},\"refs\":{},\"arefs\":{},\"handles\":{}",
-                    fm.atlas_bytes / 1024,
-                    fm.layout_cache_bytes / 1024,
-                    private_kb(),
-                    roots[0], roots[1], roots[2], roots[3], roots[4], roots[5]
-                ));
-            }
-            {
-                let s = session().lock().unwrap();
-                out.push_str(",\"states\":[");
-                out.push_str(&s.state_names.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","));
-                out.push(']');
-                out.push_str(&format!(
-                    ",\"states_lock\":{}",
-                    s.states_lock.map_or("null".to_string(), |v| format!("{v}"))
-                ));
-            }
-            out.push('}');
-            Ok(out)
-        }
+        "perf" => op_perf(cx),
+        "state" => op_state(cx),
         "undo" | "redo" => {
             session().lock().unwrap().undo_redo = Some(op == "undo");
             cx.redraw_all();
             Ok(format!("{{\"ok\":1,\"op\":{}}}", json_str(op)))
         }
-        "theme" => {
-            // Set one global theme value: name=color_x&value=#hex, or a number.
-            let name = arg(args, &["name"]).unwrap_or("").to_string();
-            let value = arg(args, &["value"]).unwrap_or("").to_string();
-            if value.is_empty() {
-                // No value: report the theme's current one.
-                let current = theme_values(cx)
-                    .into_iter()
-                    .find(|(n, _, _, _)| *n == name)
-                    .map(|(_, _, v, _)| theme_val_text(v));
-                return Ok(format!(
-                    "{{\"ok\":1,\"theme\":{},\"value\":{}}}",
-                    json_str(&name),
-                    current.map_or("null".to_string(), |v| json_str(&v))
-                ));
-            }
-            session().lock().unwrap().theme_req = Some((name.clone(), value.clone()));
-            cx.redraw_all();
-            Ok(format!("{{\"ok\":1,\"theme\":{},\"value\":{}}}", json_str(&name), json_str(&value)))
-        }
-        "census" => {
-            // A leak hunt's reading: collect, then count every surviving
-            // object by the site of the template it was built from. Two
-            // readings apart in time say which kind of object is piling up.
-            let rows = cx.with_vm(|vm| {
-                vm.gc();
-                let ids = vm.heap().alloced_object_ids();
-                let mut by_site: std::collections::HashMap<String, usize> = Default::default();
-                for obj in ids {
-                    let chain = vm.construction_chain(obj.into());
-                    let site = chain
-                        .iter()
-                        .find_map(|lvl| lvl.loc.as_ref().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(l.file()), l.line)))
-                        .unwrap_or_else(|| {
-                            // No site anywhere up the chain: say what the
-                            // object is by its own keys and by what its proto
-                            // is -- a keyless object is told apart by the
-                            // proto alone.
-                            let keys = chain
-                                .first()
-                                .map(|lvl| format!("?{} [{}]", lvl.own_keys.len(), lvl.own_keys.iter().take(3).map(|k| crate::widget_tree::live_id_token(*k)).collect::<Vec<_>>().join(",")))
-                                .unwrap_or_else(|| "?".to_string());
-                            let proto = vm.heap().proto(obj);
-                            let proto = if let Some(id) = proto.as_id() {
-                                format!("proto=id:{}", crate::widget_tree::live_id_token(id))
-                            } else if let Some(pobj) = proto.as_object() {
-                                let pchain = vm.construction_chain(pobj.into());
-                                let psite = pchain
-                                    .iter()
-                                    .find_map(|lvl| lvl.loc.as_ref().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(l.file()), l.line)));
-                                let pkeys = pchain.first().map(|lvl| lvl.own_keys.len()).unwrap_or(0);
-                                format!("proto=obj:{}:{pkeys}", psite.unwrap_or_else(|| "?".to_string()))
-                            } else if proto.is_nil() {
-                                "proto=nil".to_string()
-                            } else {
-                                let text = format!("{proto:?}");
-                                format!("proto=other:{}", text.chars().take(40).collect::<String>())
-                            };
-                            format!("{keys} {proto}")
-                        });
-                    *by_site.entry(site).or_insert(0) += 1;
-                }
-                let mut rows: Vec<(String, usize)> = by_site.into_iter().collect();
-                rows.sort_by(|a, b| b.1.cmp(&a.1));
-                rows
-            });
-            let total: usize = rows.iter().map(|(_, n)| n).sum();
-            let body = rows
-                .iter()
-                .take(400)
-                .map(|(site, n)| format!("[{},{}]", json_str(site), n))
-                .collect::<Vec<_>>()
-                .join(",");
-            Ok(format!("{{\"ok\":1,\"total\":{total},\"sites\":[{body}]}}"))
-        }
-        "reach" => {
-            // A leak hunt's reading: how many objects each collector root
-            // reaches, walked by hand over own keys, the vec part and the
-            // proto. The module tree is walked once per module; every other
-            // root is walked with the module tree already marked, so what it
-            // reports is what it alone keeps alive.
-            fn reach(vm: &mut ScriptVm, seeds: &[ScriptObject], visited: &mut std::collections::HashSet<ScriptObject>) -> usize {
-                vm.heap().reach_count(seeds, visited)
-            }
-            let report = cx.with_vm(|vm| {
-                vm.gc();
-                let modules = vm.modules();
-                let module_ids: Vec<(String, ScriptObject)> = vm
-                    .construction_chain(modules.into())
-                    .first()
-                    .map(|lvl| {
-                        lvl.own_keys
-                            .iter()
-                            .filter_map(|k| vm.value(modules, *k).as_object().map(|o| (crate::widget_tree::live_id_token(*k), o)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut out = String::new();
-                let mut all_modules: std::collections::HashSet<ScriptObject> = Default::default();
-                all_modules.insert(modules);
-                out.push_str("\"modules\":{");
-                let mut first = true;
-                for (name, obj) in &module_ids {
-                    let mut visited: std::collections::HashSet<ScriptObject> = Default::default();
-                    visited.insert(modules);
-                    let n = reach(vm, &[*obj], &mut visited);
-                    all_modules.extend(visited.iter().copied());
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    out.push_str(&format!("{}:{n}", json_str(name)));
-                }
-                out.push('}');
-                let (protos, defaults) = vm.heap().type_root_ids();
-                let refs = vm.heap().root_object_ids();
-                let bodies = vm.body_root_ids();
-                for (name, seeds) in [("typeprotos", protos), ("typedefaults", defaults), ("bodies", bodies), ("refs", refs.clone())] {
-                    let mut visited = all_modules.clone();
-                    let n = reach(vm, &seeds, &mut visited);
-                    out.push_str(&format!(",\"{name}\":{n}"));
-                }
-                // The refs one by one: what each Rust-held reference keeps
-                // alive beyond the module tree, the biggest first, each named
-                // by its template's site and first keys.
-                let mut per_ref: Vec<(usize, String)> = refs
-                    .iter()
-                    .map(|obj| {
-                        let mut visited = all_modules.clone();
-                        let n = reach(vm, &[*obj], &mut visited);
-                        let chain = vm.construction_chain((*obj).into());
-                        let site = chain
-                            .iter()
-                            .find_map(|lvl| lvl.loc.as_ref().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(l.file()), l.line)))
-                            .unwrap_or_else(|| "?".to_string());
-                        let keys: Vec<String> = chain
-                            .first()
-                            .map(|lvl| lvl.own_keys.iter().take(5).map(|k| crate::widget_tree::live_id_token(*k)).collect())
-                            .unwrap_or_default();
-                        (n, format!("{site} keys={} [{}] obj={}", chain.first().map(|l| l.own_keys.len()).unwrap_or(0), keys.join(","), obj.index()))
-                    })
-                    .collect();
-                per_ref.sort_by(|a, b| b.0.cmp(&a.0));
-                out.push_str(",\"top_refs\":[");
-                out.push_str(&per_ref.iter().take(1200).map(|(n, s)| format!("[{n},{}]", json_str(s))).collect::<Vec<_>>().join(","));
-                out.push(']');
-                out
-            });
-            Ok(format!("{{\"ok\":1,{report}}}"))
-        }
-        "pulse" => {
-            // Pin the theme pulse on a colour (name=color_x or a #hex);
-            // an empty name restores and unpins.
-            let name = arg(args, &["name", "color"]).unwrap_or("").to_string();
-            let lock = arg(args, &["m"]).and_then(|s| s.parse::<f32>().ok()).map(|m| m.clamp(0.0, 1.0));
-            {
-                let mut s = session().lock().unwrap();
-                s.pulse_req = Some(name.clone());
-                s.pulse_lock = lock;
-            }
-            cx.redraw_all();
-            Ok(format!(
-                "{{\"ok\":1,\"pulse\":{},\"m\":{}}}",
-                json_str(&name),
-                lock.map_or("null".to_string(), |m| format!("{m}"))
-            ))
-        }
+        "theme" => op_theme(cx, args),
+        "census" => op_census(cx),
+        "reach" => op_reach(cx),
+        "pulse" => op_pulse(cx, args),
         "motion" => motion_remote(cx, args),
-        "states" => {
-            // The state swatches' pose lock: phase=0 (off pose), 1 (on
-            // pose), any mix between, or auto to animate again.
-            let phase = arg(args, &["phase"]).map(|s| s.to_string());
-            let mut s = session().lock().unwrap();
-            match phase.as_deref() {
-                Some("auto") => s.states_lock = None,
-                Some(p) => {
-                    if let Ok(v) = p.parse::<f64>() {
-                        s.states_lock = Some(v.clamp(0.0, 1.0));
-                    }
-                }
-                None => {}
-            }
-            let lock = s.states_lock;
-            let names = s.state_names.clone();
-            drop(s);
-            cx.redraw_all();
-            Ok(format!(
-                "{{\"ok\":1,\"lock\":{},\"states\":[{}]}}",
-                lock.map_or("null".to_string(), |v| format!("{v}")),
-                names.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(",")
-            ))
-        }
-        "apply" => {
-            let path = arg(args, &["path", "p"]).ok_or("need path=")?.to_string();
-            let chunk = match arg(args, &["splash", "s", "chunk"]) {
-                Some(chunk) => chunk.to_string(),
-                None if arg(args, &["const"]).is_some() => String::new(),
-                None => {
-                    let prop = arg(args, &["prop"]).ok_or("need splash= or prop=+value=")?;
-                    let value = arg(args, &["value", "v"]).ok_or("need value=")?;
-                    format!("{prop}: {value}")
-                }
-            };
-            let widget = {
-                // Anonymous path segments (`-`, list indices) do not round-trip
-                // the path finder; the pinned selection resolves by uid, and a
-                // caller may pass uid= outright.
-                let by_uid = arg(args, &["uid"]).and_then(|s| s.parse::<u64>().ok());
-                let pinned = session().lock().unwrap().pinned.clone();
-                let w = match (by_uid, pinned) {
-                    (Some(uid), _) => cx.widget_tree().widget(WidgetUid(uid)),
-                    (None, Some(p)) if p.path == path => cx.widget_tree().widget(WidgetUid(p.uid)),
-                    _ => WidgetRef::empty(),
-                };
-                if w.is_empty() {
-                    resolve_widget_by_path(cx, &path)?
-                } else {
-                    w
-                }
-            };
-            // Applying to a widget selects it — the AI tweaks the very
-            // instance the person would see outlined.
-            let resolved_path = {
-                let uid = widget.widget_uid();
-                let ids = cx.widget_tree().path_to(uid);
-                if ids.is_empty() {
-                    path.clone()
-                } else {
-                    ids.iter()
-                        .map(|id| live_id_token(*id))
-                        .collect::<Vec<_>>()
-                        .join(".")
-                }
-            };
-            // A shader constant by name: hot-patched on the GPU (reset=1 puts
-            // the literal back). No chunk, no recompile.
-            if let Some(cname) = arg(args, &["const"]).map(|s| s.to_string()) {
-                let reset = arg(args, &["reset"]).is_some_and(|r| r == "1" || r == "true");
-                let value = if reset {
-                    None
-                } else {
-                    Some(
-                        arg(args, &["value", "v"])
-                            .ok_or("need value= (or reset=1)")?
-                            .trim()
-                            .parse::<f64>()
-                            .map_err(|_| "value= must be a number".to_string())?,
-                    )
-                };
-                let (old, new) = const_set(cx, &widget, &resolved_path, &cname, value, "remote")?;
-                let inspection = pin_remote_edit(cx, &widget, &resolved_path);
-                return Ok(format!(
-                    "{{\"ok\":1,\"path\":{},\"const\":{},\"old\":{},\"new\":{},\"selected\":{},\"inspection\":{}}}",
-                    json_str(&resolved_path),
-                    json_str(&cname),
-                    fmt_f64(old as f64),
-                    fmt_f64(new as f64),
-                    inspection.is_none(),
-                    inspection.map(json_str).unwrap_or_else(|| "null".to_string())
-                ));
-            }
-            let applied = apply_splash_chunk(cx, &widget, &resolved_path, &chunk, "remote");
-            {
-                // The prompt's answer landed (or failed): say so in the panel.
-                let mut s = session().lock().unwrap();
-                if let Some((ppath, _)) = s.vibe_pending.clone() {
-                    if ppath == resolved_path || ppath == path {
-                        s.vibe_status = match &applied {
-                            Ok(_) => "applied \u{2713}".to_string(),
-                            Err(e) => format!("error: {e}"),
-                        };
-                        s.vibe_pending = None;
-                    }
-                }
-            }
-            cx.redraw_all();
-            let changed = applied?;
-            // A fn rewrite from the AI shows in the source view as applied.
-            record_fn_overrides(cx, widget.widget_uid().0, &chunk);
-            let inspection = pin_remote_edit(cx, &widget, &resolved_path);
-            Ok(format!(
-                "{{\"ok\":1,\"path\":{},\"changed\":{},\"selected\":{},\"inspection\":{}}}",
-                json_str(&resolved_path),
-                diff_json(&changed),
-                inspection.is_none(),
-                inspection.map(json_str).unwrap_or_else(|| "null".to_string())
-            ))
-        }
+        "states" => op_states(cx, args),
+        "apply" => op_apply(cx, args),
         "diff" => {
             let diff = session().lock().unwrap().diff.clone();
             Ok(format!("{{\"diff\":{}}}", diff_json(&diff)))
@@ -6195,6 +5560,703 @@ pub fn tweak_callback(
         }
         other => Err(format!("bad tweak op {other:?}")),
     }
+}
+
+/// `state`: the pinned selection, its properties and its cascade.
+#[inline(never)]
+fn state_selection(cx: &mut Cx, out: &mut String, pick: &TweakPick) {
+    out.push_str(",\"sel\":");
+    out.push_str(&pick_json(pick));
+    // "ref" is the EXACT reference: the indexed path, where every
+    // anonymous node carries its position. `path` renders those
+    // as a bare `-`, so a run of unnamed containers reads the same
+    // for all of them; `ref` is the one to quote and to feed back
+    // to /tweak/apply, and it is what a note is keyed by.
+    out.push_str(&format!(",\"ref\":{}", json_str(&indexed_path(cx, pick.uid))));
+    // Resolve by UID first: paths with anonymous numeric
+    // segments (a list item's `demos.1` Slider) do not
+    // round-trip through the path finder, but the uid is
+    // always exact for the pinned selection.
+    let widget = {
+        let by_uid = cx.widget_tree().widget(WidgetUid(pick.uid));
+        if by_uid.is_empty() {
+            resolve_widget_by_path(cx, &pick.path).ok()
+        } else {
+            Some(by_uid)
+        }
+    };
+    if let Some(widget) = widget {
+        out.push_str(",\"props\":[");
+        for (index, (name, value, is_set)) in
+            reflect_flat(cx, &widget).into_iter().enumerate()
+        {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"n\":{},\"v\":{}{}}}",
+                json_str(&name),
+                json_str(&value),
+                if is_set { ",\"set\":1" } else { "" }
+            ));
+        }
+        out.push(']');
+        out.push_str(",\"cascade\":[");
+        for (index, lvl) in cascade_levels(cx, &widget).iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"loc\":{},\"file\":{},\"line\":{}",
+                json_str(&lvl.loc),
+                json_str(&lvl.file),
+                lvl.line
+            ));
+            if let Some(doc) = &lvl.doc {
+                out.push_str(&format!(",\"doc\":{}", json_str(doc)));
+            }
+            if !lvl.field_docs.is_empty() {
+                out.push_str(",\"fields\":{");
+                for (j, (field, doc)) in lvl.field_docs.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "{}:{}",
+                        json_str(field),
+                        json_str(doc)
+                    ));
+                }
+                out.push('}');
+            }
+            out.push_str(",\"sets\":[");
+            for (j, (name, _)) in lvl.sets.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_str(name));
+            }
+            out.push(']');
+            let over: Vec<&String> = lvl
+                .sets
+                .iter()
+                .filter(|(_, overridden)| *overridden)
+                .map(|(name, _)| name)
+                .collect();
+            if !over.is_empty() {
+                out.push_str(",\"over\":[");
+                for (j, name) in over.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&json_str(name));
+                }
+                out.push(']');
+            }
+            out.push('}');
+        }
+        out.push(']');
+    }
+}
+
+/// `state`: what is written and waiting in the outbox.
+#[inline(never)]
+fn state_queued(out: &mut String) {
+    // Written and waiting, on purpose: NOT requests. An agent
+    // sees them so it knows something is being composed, and
+    // acts only when they arrive as asks.
+    let outbox = session().lock().unwrap().outbox.clone();
+    if !outbox.is_empty() {
+        out.push_str(",\"queued\":[");
+        for (i, item) in outbox.iter().enumerate() {
+            let (path, text) = (&item.path, &item.text);
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"path\":{},\"text\":{}}}",
+                json_str(path),
+                json_str(text)
+            ));
+        }
+        out.push(']');
+    }
+}
+
+/// `state`: the renames and conversions asked for.
+#[inline(never)]
+fn state_requests(out: &mut String) {
+    // Both under one lock: a dock ask's `do` names the widget by
+    // the rename that stands for it.
+    let (renames, converts) = {
+        let mut s = session().lock().unwrap();
+        s.load_renames();
+        s.load_converts();
+        (s.renames.clone(), s.converts.clone())
+    };
+    if !renames.is_empty() {
+        out.push_str(",\"renames\":[");
+        for (i, rename) in renames.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"ref\":{},\"from\":{},\"to\":{}}}",
+                json_str(&rename.reference),
+                json_str(&rename.from),
+                json_str(&rename.to)
+            ));
+        }
+        out.push(']');
+    }
+    if !converts.is_empty() {
+        out.push_str(",\"converts\":");
+        out.push_str(&converts_json(&converts, &renames));
+    }
+}
+
+/// `state`: the pinned notes.
+#[inline(never)]
+fn state_notes(out: &mut String) {
+    let notes = {
+        // Pinned notes are part of the state whether or not a
+        // card has been opened this run.
+        let mut s = session().lock().unwrap();
+        s.load_notes();
+        s.notes.clone()
+    };
+    if !notes.is_empty() {
+        out.push_str(",\"notes\":[");
+        for (i, note) in notes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let mentions = note_mentions(&note.path, &note.text);
+            let mentions = if mentions.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ",\"mentions\":[{}]",
+                    mentions
+                        .iter()
+                        .map(|m| json_str(m))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
+            out.push_str(&format!(
+                "{{\"path\":{},\"text\":{}{}{}{}}}",
+                json_str(&note.path),
+                json_str(&note.text),
+                // A rule is not a note: an agent reading this
+                // must be able to tell what it may not break
+                // from what it is merely told.
+                if note.rules.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"rules\":{}", json_str(&note.rules))
+                },
+                mentions,
+                // "ask": the human pressed Ctrl+Enter / the
+                // sparkle on this note — act on it, do not just
+                // read it. The count rises with every send.
+                if note.sent > 0 { format!(",\"ask\":{}", note.sent) } else { String::new() },
+            ));
+        }
+        out.push(']');
+    }
+}
+
+/// `state`: the shader asks waiting for an answer.
+#[inline(never)]
+fn state_vibes(out: &mut String) {
+    let vibes = session().lock().unwrap().vibes.clone();
+    if !vibes.is_empty() {
+        out.push_str(",\"vibe\":[");
+        for (i, (vpath, vlayer, vprompt, vfns)) in vibes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"path\":{},\"layer\":{},\"prompt\":{},\"fns\":{}}}",
+                json_str(vpath),
+                json_str(vlayer),
+                json_str(vprompt),
+                json_str(vfns)
+            ));
+        }
+        out.push(']');
+    }
+}
+
+/// `state`: memory, by owner.
+#[inline(never)]
+fn state_memory(cx: &mut Cx, out: &mut String) {
+    let (heap, live, bodies, roots) = cx.with_vm(|vm| {
+        (vm.heap().objects_len(), vm.heap().gc_live_len(), vm.body_count(), vm.heap().root_counts())
+    });
+    let (threads, paused, foot) = cx.with_vm(|vm| {
+        let n = vm.thread_count();
+        let mut foot = [0usize; 5];
+        let mut paused = 0usize;
+        for i in 0..n {
+            if let Some((f, is_paused)) = vm.thread_footprint(i) {
+                for k in 0..5 {
+                    foot[k] += f[k];
+                }
+                if is_paused {
+                    paused += 1;
+                }
+            }
+        }
+        (n, paused, foot)
+    });
+    out.push_str(&format!(
+        ",\"threads\":{threads},\"paused\":{paused},\"stack\":{},\"slots\":{},\"scopes\":{},\"mes\":{},\"loops\":{}",
+        foot[0], foot[1], foot[2], foot[3], foot[4]
+    ));
+    let lists = cx.draw_lists.id_iter().count();
+    let items: usize = cx.draw_lists.id_iter().map(|id| cx.draw_lists[id].draw_items.len()).sum();
+    let fonts = cx
+        .get_global::<std::rc::Rc<std::cell::RefCell<crate::makepad_draw::text::fonts::Fonts>>>()
+        .clone();
+    let fm = fonts.borrow().memory_bytes();
+    out.push_str(&format!(
+        ",\"heap\":{heap},\"live\":{live},\"bodies\":{bodies},\"lists\":{lists},\"items\":{items},\"atlas_kb\":{},\"layout_kb\":{},\"private_kb\":{},\"types\":{},\"defaults\":{},\"pods\":{},\"refs\":{},\"arefs\":{},\"handles\":{}",
+        fm.atlas_bytes / 1024,
+        fm.layout_cache_bytes / 1024,
+        private_kb(),
+        roots[0], roots[1], roots[2], roots[3], roots[4], roots[5]
+    ));
+}
+
+/// `toggle`: tweak mode and the annotate pen, on or off.
+#[inline(never)]
+fn op_toggle(cx: &mut Cx, args: &[(String, String)]) -> Result<String, String> {
+    let on = match arg(args, &["on"]) {
+        Some(value) => !matches!(value, "0" | "false" | "off" | "no"),
+        None => !tweak_is_on(),
+    };
+    if let Some(annotate) = arg(args, &["annotate", "draw"]) {
+        session().lock().unwrap().annotate =
+            !matches!(annotate, "0" | "false" | "off" | "no");
+    }
+    set_tweak_on(cx, on);
+    let annotate = session().lock().unwrap().annotate;
+    Ok(format!(
+        "{{\"on\":{},\"annotate\":{}}}",
+        if on { 1 } else { 0 },
+        if annotate { 1 } else { 0 }
+    ))
+}
+
+/// `perf`: turns the perf monitor on, then reads its ring averages.
+#[inline(never)]
+fn op_perf(cx: &mut Cx) -> Result<String, String> {
+    if !cx.perf_monitor.enabled() {
+        cx.perf_monitor.set_enabled(true);
+        return Ok("{\"enabled\":1,\"note\":\"call again for data\"}".to_string());
+    }
+    let mut frames = Vec::new();
+    cx.perf_monitor.read(&mut frames);
+    let live: Vec<_> = frames.iter().filter(|f| f.gap_ms > 0.0).collect();
+    let n = live.len().max(1) as f32;
+    let avg_gap: f32 = live.iter().map(|f| f.gap_ms).sum::<f32>() / n;
+    let max_gap: f32 = live.iter().map(|f| f.gap_ms).fold(0.0, f32::max);
+    let mut sorted: Vec<f32> = live.iter().map(|f| f.gap_ms).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p95 = sorted.get(sorted.len().saturating_sub(1) * 95 / 100).copied().unwrap_or(0.0);
+    let mut out = format!(
+        "{{\"frames_painted\":{},\"ring_frames\":{},\"gap_avg_ms\":{:.2},\"gap_p95_ms\":{:.2},\"gap_max_ms\":{:.2},\"channels\":{{",
+        cx.perf_monitor.frames_painted(), live.len(), avg_gap, p95, max_gap
+    );
+    let names: Vec<String> = cx.perf_monitor.channels().iter().map(|c| c.name.clone()).collect();
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        let avg_us: f32 = live.iter().map(|f| f.channel_us[i] as f32).sum::<f32>() / n;
+        let max_us = live.iter().map(|f| f.channel_us[i]).max().unwrap_or(0);
+        out.push_str(&format!("{}:{{\"avg_us\":{:.0},\"max_us\":{}}}", json_str(name), avg_us, max_us));
+    }
+    let ts = cx.widget_tree().stats();
+    out.push_str(&format!(
+        "}},\"tree\":{{\"lookups\":{},\"misses\":{},\"walk_nodes\":{},\"invalidations\":{},\"stores_skipped\":{}}}}}",
+        ts.lookups, ts.cache_misses, ts.walk_nodes, ts.invalidations, ts.stores_skipped
+    ));
+    Ok(out)
+}
+
+/// `state`: everything a remote reader sees of the session.
+#[inline(never)]
+fn op_state(cx: &mut Cx) -> Result<String, String> {
+    let (pinned, hover, diff, strokes) = {
+        let s = session().lock().unwrap();
+        (
+            s.pinned.clone(),
+            s.hover.clone(),
+            s.diff.clone(),
+            s.strokes.clone(),
+        )
+    };
+    let mut out = format!("{{\"on\":{}", if tweak_is_on() { 1 } else { 0 });
+    if let Some(r) = session().lock().unwrap().popup {
+        out.push_str(&format!(",\"popup\":[{},{},{},{}]", r.pos.x, r.pos.y, r.size.x, r.size.y));
+    }
+    if let Some(pick) = &pinned {
+        state_selection(cx, &mut out, pick);
+    }
+    state_queued(&mut out);
+    state_requests(&mut out);
+    if let Some(pick) = &hover {
+        out.push_str(",\"hover\":");
+        out.push_str(&pick_json(pick));
+    }
+    state_notes(&mut out);
+    {
+        // The app-wide rules ride alongside the notes, so a standing
+        // rule is readable without the app running and without
+        // guessing which widget it might have been attached to.
+        let rules = {
+            let mut s = session().lock().unwrap();
+            s.load_app_rules();
+            s.app_rules.clone()
+        };
+        if !rules.trim().is_empty() {
+            out.push_str(&format!(",\"app_rules\":{}", json_str(&rules)));
+        }
+    }
+    state_vibes(&mut out);
+    out.push_str(",\"diff\":");
+    out.push_str(&diff_json(&diff));
+    out.push_str(",\"ann\":");
+    out.push_str(&strokes_json(&strokes));
+    // The repaint counter, read WITHOUT causing a frame: two reads
+    // apart in time tell whether the window animates on its own
+    // (a shader that reads draw_pass.time keeps every live pass
+    // repainting — the platform's time repaint, the spinner's too).
+    out.push_str(&format!(",\"f\":{}", cx.repaint_id()));
+    out.push_str(&format!(",\"shaders\":{}", cx.draw_shaders.shaders.len()));
+    // Memory, by owner. Two reads apart in time say which of these
+    // grows with the process: the script heap and what roots it, the
+    // draw lists, the text caches, the process itself. The `census`
+    // and `reach` ops go further when one of them does.
+    state_memory(cx, &mut out);
+    {
+        let s = session().lock().unwrap();
+        out.push_str(",\"states\":[");
+        out.push_str(&s.state_names.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","));
+        out.push(']');
+        out.push_str(&format!(
+            ",\"states_lock\":{}",
+            s.states_lock.map_or("null".to_string(), |v| format!("{v}"))
+        ));
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// `theme`: reads or sets one global theme value.
+#[inline(never)]
+fn op_theme(cx: &mut Cx, args: &[(String, String)]) -> Result<String, String> {
+    // Set one global theme value: name=color_x&value=#hex, or a number.
+    let name = arg(args, &["name"]).unwrap_or("").to_string();
+    let value = arg(args, &["value"]).unwrap_or("").to_string();
+    if value.is_empty() {
+        // No value: report the theme's current one.
+        let current = theme_values(cx)
+            .into_iter()
+            .find(|(n, _, _, _)| *n == name)
+            .map(|(_, _, v, _)| theme_val_text(v));
+        return Ok(format!(
+            "{{\"ok\":1,\"theme\":{},\"value\":{}}}",
+            json_str(&name),
+            current.map_or("null".to_string(), |v| json_str(&v))
+        ));
+    }
+    session().lock().unwrap().theme_req = Some((name.clone(), value.clone()));
+    cx.redraw_all();
+    Ok(format!("{{\"ok\":1,\"theme\":{},\"value\":{}}}", json_str(&name), json_str(&value)))
+}
+
+/// `census`: every surviving script object, counted by template site.
+#[inline(never)]
+fn op_census(cx: &mut Cx) -> Result<String, String> {
+    // A leak hunt's reading: collect, then count every surviving
+    // object by the site of the template it was built from. Two
+    // readings apart in time say which kind of object is piling up.
+    let rows = cx.with_vm(|vm| {
+        vm.gc();
+        let ids = vm.heap().alloced_object_ids();
+        let mut by_site: std::collections::HashMap<String, usize> = Default::default();
+        for obj in ids {
+            let chain = vm.construction_chain(obj.into());
+            let site = chain
+                .iter()
+                .find_map(|lvl| lvl.loc.as_ref().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(l.file()), l.line)))
+                .unwrap_or_else(|| {
+                    // No site anywhere up the chain: say what the
+                    // object is by its own keys and by what its proto
+                    // is -- a keyless object is told apart by the
+                    // proto alone.
+                    let keys = chain
+                        .first()
+                        .map(|lvl| format!("?{} [{}]", lvl.own_keys.len(), lvl.own_keys.iter().take(3).map(|k| crate::widget_tree::live_id_token(*k)).collect::<Vec<_>>().join(",")))
+                        .unwrap_or_else(|| "?".to_string());
+                    let proto = vm.heap().proto(obj);
+                    let proto = if let Some(id) = proto.as_id() {
+                        format!("proto=id:{}", crate::widget_tree::live_id_token(id))
+                    } else if let Some(pobj) = proto.as_object() {
+                        let pchain = vm.construction_chain(pobj.into());
+                        let psite = pchain
+                            .iter()
+                            .find_map(|lvl| lvl.loc.as_ref().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(l.file()), l.line)));
+                        let pkeys = pchain.first().map(|lvl| lvl.own_keys.len()).unwrap_or(0);
+                        format!("proto=obj:{}:{pkeys}", psite.unwrap_or_else(|| "?".to_string()))
+                    } else if proto.is_nil() {
+                        "proto=nil".to_string()
+                    } else {
+                        let text = format!("{proto:?}");
+                        format!("proto=other:{}", text.chars().take(40).collect::<String>())
+                    };
+                    format!("{keys} {proto}")
+                });
+            *by_site.entry(site).or_insert(0) += 1;
+        }
+        let mut rows: Vec<(String, usize)> = by_site.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows
+    });
+    let total: usize = rows.iter().map(|(_, n)| n).sum();
+    let body = rows
+        .iter()
+        .take(400)
+        .map(|(site, n)| format!("[{},{}]", json_str(site), n))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!("{{\"ok\":1,\"total\":{total},\"sites\":[{body}]}}"))
+}
+
+/// `reach`: how many objects each collector root keeps alive.
+#[inline(never)]
+fn op_reach(cx: &mut Cx) -> Result<String, String> {
+    // A leak hunt's reading: how many objects each collector root
+    // reaches, walked by hand over own keys, the vec part and the
+    // proto. The module tree is walked once per module; every other
+    // root is walked with the module tree already marked, so what it
+    // reports is what it alone keeps alive.
+    fn reach(vm: &mut ScriptVm, seeds: &[ScriptObject], visited: &mut std::collections::HashSet<ScriptObject>) -> usize {
+        vm.heap().reach_count(seeds, visited)
+    }
+    let report = cx.with_vm(|vm| {
+        vm.gc();
+        let modules = vm.modules();
+        let module_ids: Vec<(String, ScriptObject)> = vm
+            .construction_chain(modules.into())
+            .first()
+            .map(|lvl| {
+                lvl.own_keys
+                    .iter()
+                    .filter_map(|k| vm.value(modules, *k).as_object().map(|o| (crate::widget_tree::live_id_token(*k), o)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out = String::new();
+        let mut all_modules: std::collections::HashSet<ScriptObject> = Default::default();
+        all_modules.insert(modules);
+        out.push_str("\"modules\":{");
+        let mut first = true;
+        for (name, obj) in &module_ids {
+            let mut visited: std::collections::HashSet<ScriptObject> = Default::default();
+            visited.insert(modules);
+            let n = reach(vm, &[*obj], &mut visited);
+            all_modules.extend(visited.iter().copied());
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&format!("{}:{n}", json_str(name)));
+        }
+        out.push('}');
+        let (protos, defaults) = vm.heap().type_root_ids();
+        let refs = vm.heap().root_object_ids();
+        let bodies = vm.body_root_ids();
+        for (name, seeds) in [("typeprotos", protos), ("typedefaults", defaults), ("bodies", bodies), ("refs", refs.clone())] {
+            let mut visited = all_modules.clone();
+            let n = reach(vm, &seeds, &mut visited);
+            out.push_str(&format!(",\"{name}\":{n}"));
+        }
+        // The refs one by one: what each Rust-held reference keeps
+        // alive beyond the module tree, the biggest first, each named
+        // by its template's site and first keys.
+        let mut per_ref: Vec<(usize, String)> = refs
+            .iter()
+            .map(|obj| {
+                let mut visited = all_modules.clone();
+                let n = reach(vm, &[*obj], &mut visited);
+                let chain = vm.construction_chain((*obj).into());
+                let site = chain
+                    .iter()
+                    .find_map(|lvl| lvl.loc.as_ref().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(l.file()), l.line)))
+                    .unwrap_or_else(|| "?".to_string());
+                let keys: Vec<String> = chain
+                    .first()
+                    .map(|lvl| lvl.own_keys.iter().take(5).map(|k| crate::widget_tree::live_id_token(*k)).collect())
+                    .unwrap_or_default();
+                (n, format!("{site} keys={} [{}] obj={}", chain.first().map(|l| l.own_keys.len()).unwrap_or(0), keys.join(","), obj.index()))
+            })
+            .collect();
+        per_ref.sort_by(|a, b| b.0.cmp(&a.0));
+        out.push_str(",\"top_refs\":[");
+        out.push_str(&per_ref.iter().take(1200).map(|(n, s)| format!("[{n},{}]", json_str(s))).collect::<Vec<_>>().join(","));
+        out.push(']');
+        out
+    });
+    Ok(format!("{{\"ok\":1,{report}}}"))
+}
+
+/// `pulse`: pins the theme pulse on a colour.
+#[inline(never)]
+fn op_pulse(cx: &mut Cx, args: &[(String, String)]) -> Result<String, String> {
+    // Pin the theme pulse on a colour (name=color_x or a #hex);
+    // an empty name restores and unpins.
+    let name = arg(args, &["name", "color"]).unwrap_or("").to_string();
+    let lock = arg(args, &["m"]).and_then(|s| s.parse::<f32>().ok()).map(|m| m.clamp(0.0, 1.0));
+    {
+        let mut s = session().lock().unwrap();
+        s.pulse_req = Some(name.clone());
+        s.pulse_lock = lock;
+    }
+    cx.redraw_all();
+    Ok(format!(
+        "{{\"ok\":1,\"pulse\":{},\"m\":{}}}",
+        json_str(&name),
+        lock.map_or("null".to_string(), |m| format!("{m}"))
+    ))
+}
+
+/// `states`: the state swatches' pose lock.
+#[inline(never)]
+fn op_states(cx: &mut Cx, args: &[(String, String)]) -> Result<String, String> {
+    // The state swatches' pose lock: phase=0 (off pose), 1 (on
+    // pose), any mix between, or auto to animate again.
+    let phase = arg(args, &["phase"]).map(|s| s.to_string());
+    let mut s = session().lock().unwrap();
+    match phase.as_deref() {
+        Some("auto") => s.states_lock = None,
+        Some(p) => {
+            if let Ok(v) = p.parse::<f64>() {
+                s.states_lock = Some(v.clamp(0.0, 1.0));
+            }
+        }
+        None => {}
+    }
+    let lock = s.states_lock;
+    let names = s.state_names.clone();
+    drop(s);
+    cx.redraw_all();
+    Ok(format!(
+        "{{\"ok\":1,\"lock\":{},\"states\":[{}]}}",
+        lock.map_or("null".to_string(), |v| format!("{v}")),
+        names.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(",")
+    ))
+}
+
+/// `apply`: a splash chunk, a property or a shader constant onto a widget.
+#[inline(never)]
+fn op_apply(cx: &mut Cx, args: &[(String, String)]) -> Result<String, String> {
+    let path = arg(args, &["path", "p"]).ok_or("need path=")?.to_string();
+    let chunk = match arg(args, &["splash", "s", "chunk"]) {
+        Some(chunk) => chunk.to_string(),
+        None if arg(args, &["const"]).is_some() => String::new(),
+        None => {
+            let prop = arg(args, &["prop"]).ok_or("need splash= or prop=+value=")?;
+            let value = arg(args, &["value", "v"]).ok_or("need value=")?;
+            format!("{prop}: {value}")
+        }
+    };
+    let widget = {
+        // Anonymous path segments (`-`, list indices) do not round-trip
+        // the path finder; the pinned selection resolves by uid, and a
+        // caller may pass uid= outright.
+        let by_uid = arg(args, &["uid"]).and_then(|s| s.parse::<u64>().ok());
+        let pinned = session().lock().unwrap().pinned.clone();
+        let w = match (by_uid, pinned) {
+            (Some(uid), _) => cx.widget_tree().widget(WidgetUid(uid)),
+            (None, Some(p)) if p.path == path => cx.widget_tree().widget(WidgetUid(p.uid)),
+            _ => WidgetRef::empty(),
+        };
+        if w.is_empty() {
+            resolve_widget_by_path(cx, &path)?
+        } else {
+            w
+        }
+    };
+    // Applying to a widget selects it — the AI tweaks the very
+    // instance the person would see outlined.
+    let resolved_path = {
+        let uid = widget.widget_uid();
+        let ids = cx.widget_tree().path_to(uid);
+        if ids.is_empty() {
+            path.clone()
+        } else {
+            ids.iter()
+                .map(|id| live_id_token(*id))
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+    };
+    // A shader constant by name: hot-patched on the GPU (reset=1 puts
+    // the literal back). No chunk, no recompile.
+    if let Some(cname) = arg(args, &["const"]).map(|s| s.to_string()) {
+        let reset = arg(args, &["reset"]).is_some_and(|r| r == "1" || r == "true");
+        let value = if reset {
+            None
+        } else {
+            Some(
+                arg(args, &["value", "v"])
+                    .ok_or("need value= (or reset=1)")?
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "value= must be a number".to_string())?,
+            )
+        };
+        let (old, new) = const_set(cx, &widget, &resolved_path, &cname, value, "remote")?;
+        let inspection = pin_remote_edit(cx, &widget, &resolved_path);
+        return Ok(format!(
+            "{{\"ok\":1,\"path\":{},\"const\":{},\"old\":{},\"new\":{},\"selected\":{},\"inspection\":{}}}",
+            json_str(&resolved_path),
+            json_str(&cname),
+            fmt_f64(old as f64),
+            fmt_f64(new as f64),
+            inspection.is_none(),
+            inspection.map(json_str).unwrap_or_else(|| "null".to_string())
+        ));
+    }
+    let applied = apply_splash_chunk(cx, &widget, &resolved_path, &chunk, "remote");
+    {
+        // The prompt's answer landed (or failed): say so in the panel.
+        let mut s = session().lock().unwrap();
+        if let Some((ppath, _)) = s.vibe_pending.clone() {
+            if ppath == resolved_path || ppath == path {
+                s.vibe_status = match &applied {
+                    Ok(_) => "applied \u{2713}".to_string(),
+                    Err(e) => format!("error: {e}"),
+                };
+                s.vibe_pending = None;
+            }
+        }
+    }
+    cx.redraw_all();
+    let changed = applied?;
+    // A fn rewrite from the AI shows in the source view as applied.
+    record_fn_overrides(cx, widget.widget_uid().0, &chunk);
+    let inspection = pin_remote_edit(cx, &widget, &resolved_path);
+    Ok(format!(
+        "{{\"ok\":1,\"path\":{},\"changed\":{},\"selected\":{},\"inspection\":{}}}",
+        json_str(&resolved_path),
+        diff_json(&changed),
+        inspection.is_none(),
+        inspection.map(json_str).unwrap_or_else(|| "null".to_string())
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -6997,28 +7059,28 @@ fn current_theme_preset(cx: &mut Cx) -> usize {
 /// hides the tail and zeroes its uids, which shuts the route as well as the
 /// row.
 const EQ_ROW_IDS: [LiveId; 22] = [
-    live_id!(eq_row_0),
-    live_id!(eq_row_1),
-    live_id!(eq_row_2),
-    live_id!(eq_row_3),
-    live_id!(eq_row_4),
-    live_id!(eq_row_5),
-    live_id!(eq_row_6),
-    live_id!(eq_row_7),
-    live_id!(eq_row_8),
-    live_id!(eq_row_9),
-    live_id!(eq_row_10),
-    live_id!(eq_row_11),
-    live_id!(eq_row_12),
-    live_id!(eq_row_13),
-    live_id!(eq_row_14),
-    live_id!(eq_row_15),
-    live_id!(eq_row_16),
-    live_id!(eq_row_17),
-    live_id!(eq_row_18),
-    live_id!(eq_row_19),
-    live_id!(eq_row_20),
-    live_id!(eq_row_21),
+    id!(eq_row_0),
+    id!(eq_row_1),
+    id!(eq_row_2),
+    id!(eq_row_3),
+    id!(eq_row_4),
+    id!(eq_row_5),
+    id!(eq_row_6),
+    id!(eq_row_7),
+    id!(eq_row_8),
+    id!(eq_row_9),
+    id!(eq_row_10),
+    id!(eq_row_11),
+    id!(eq_row_12),
+    id!(eq_row_13),
+    id!(eq_row_14),
+    id!(eq_row_15),
+    id!(eq_row_16),
+    id!(eq_row_17),
+    id!(eq_row_18),
+    id!(eq_row_19),
+    id!(eq_row_20),
+    id!(eq_row_21),
 ];
 
 //// One setting of the theme builder, as a row on the screen.
@@ -7064,14 +7126,14 @@ impl BuildRow {
     /// `EQ_ROW_IDS` for why every row this panel has is a fixed slot.
     fn slot(self) -> LiveId {
         match self {
-            BuildRow::Saturation => live_id!(tb_saturation),
-            BuildRow::Lightness => live_id!(tb_lightness),
-            BuildRow::FontSize => live_id!(tb_font_size),
-            BuildRow::FontContrast => live_id!(tb_font_contrast),
-            BuildRow::TextContrast => live_id!(tb_text_contrast),
-            BuildRow::TextTint => live_id!(tb_text_tint),
-            BuildRow::Spacing => live_id!(tb_spacing),
-            BuildRow::Roundness => live_id!(tb_roundness),
+            BuildRow::Saturation => id!(tb_saturation),
+            BuildRow::Lightness => id!(tb_lightness),
+            BuildRow::FontSize => id!(tb_font_size),
+            BuildRow::FontContrast => id!(tb_font_contrast),
+            BuildRow::TextContrast => id!(tb_text_contrast),
+            BuildRow::TextTint => id!(tb_text_tint),
+            BuildRow::Spacing => id!(tb_spacing),
+            BuildRow::Roundness => id!(tb_roundness),
         }
     }
 
@@ -7080,14 +7142,14 @@ impl BuildRow {
     /// [`EQ_ROW_IDS`]' reason: every row this panel has is a fixed slot.
     fn line(self) -> LiveId {
         match self {
-            BuildRow::Saturation => live_id!(tb_saturation_row),
-            BuildRow::Lightness => live_id!(tb_lightness_row),
-            BuildRow::FontSize => live_id!(tb_font_size_row),
-            BuildRow::FontContrast => live_id!(tb_font_contrast_row),
-            BuildRow::TextContrast => live_id!(tb_text_contrast_row),
-            BuildRow::TextTint => live_id!(tb_text_tint_row),
-            BuildRow::Spacing => live_id!(tb_spacing_row),
-            BuildRow::Roundness => live_id!(tb_roundness_row),
+            BuildRow::Saturation => id!(tb_saturation_row),
+            BuildRow::Lightness => id!(tb_lightness_row),
+            BuildRow::FontSize => id!(tb_font_size_row),
+            BuildRow::FontContrast => id!(tb_font_contrast_row),
+            BuildRow::TextContrast => id!(tb_text_contrast_row),
+            BuildRow::TextTint => id!(tb_text_tint_row),
+            BuildRow::Spacing => id!(tb_spacing_row),
+            BuildRow::Roundness => id!(tb_roundness_row),
         }
     }
 
@@ -7227,8 +7289,8 @@ impl BuildLock {
     fn line(self) -> LiveId {
         match self {
             BuildLock::Row(row) => row.line(),
-            BuildLock::TextColor => live_id!(tb_text_color_row),
-            BuildLock::Palette => live_id!(tb_seed_row),
+            BuildLock::TextColor => id!(tb_text_color_row),
+            BuildLock::Palette => id!(tb_seed_row),
         }
     }
 
@@ -7245,8 +7307,8 @@ impl BuildLock {
     /// The whole line the lock stands at the head of, given the body.
     fn line_in(self, body: &WidgetRef) -> WidgetRef {
         match self {
-            BuildLock::Palette => body.child(live_id!(tb_seed_row)),
-            other => body.child(live_id!(tb_rows)).child(other.line()),
+            BuildLock::Palette => body.child(id!(tb_seed_row)),
+            other => body.child(id!(tb_rows)).child(other.line()),
         }
     }
 
@@ -7271,10 +7333,10 @@ const TB_PALETTE_LABEL: &str = "the palette";
 /// The lock's two faces inside [`TbLockT`](crate::tweaker), open first. Both
 /// are declared and only the one the row is in is drawn: see the splash for
 /// why a button's picture cannot simply be swapped.
-const TB_LOCK_FACES: [LiveId; 2] = [live_id!(lock_open), live_id!(lock_shut)];
+const TB_LOCK_FACES: [LiveId; 2] = [id!(lock_open), id!(lock_shut)];
 
 /// The id the lock is declared under inside every settings row.
-const TB_LOCK_ID: LiveId = live_id!(lock);
+const TB_LOCK_ID: LiveId = id!(lock);
 
 /// What a lock says it does, under the pointer. One line for all ten, with
 /// the row's own name in it, since the promise is the same promise and only
@@ -7316,10 +7378,10 @@ const TB_COLOR_PROPS: [&str; 4] = [
 
 /// The four colour controls over the strip, in palette order.
 const TB_COLOR_IDS: [LiveId; 4] = [
-    live_id!(tb_color_0),
-    live_id!(tb_color_1),
-    live_id!(tb_color_2),
-    live_id!(tb_color_3),
+    id!(tb_color_0),
+    id!(tb_color_1),
+    id!(tb_color_2),
+    id!(tb_color_3),
 ];
 
 /// What each of the four is called, over its control and in the seed
@@ -7400,10 +7462,10 @@ fn tb_text_labels(count: usize) -> Vec<String> {
 /// The rungs of the colour count, in `COLOR_COUNTS` order, and the word
 /// over them.
 const TB_COUNT_IDS: [LiveId; 4] = [
-    live_id!(tb_count_1),
-    live_id!(tb_count_2),
-    live_id!(tb_count_3),
-    live_id!(tb_count_4),
+    id!(tb_count_1),
+    id!(tb_count_2),
+    id!(tb_count_3),
+    id!(tb_count_4),
 ];
 const TB_COUNT_HEADER: &str = "Colours";
 
@@ -7846,6 +7908,27 @@ struct VisRow {
     /// The drawn row item; its area answers hit tests at gesture time
     /// (areas only become queryable after the frame commits).
     item: WidgetRef,
+}
+
+/// What one batch of sidebar actions asks for, carried out once all are read.
+#[derive(Default)]
+struct SidebarEdits {
+    edits: Vec<SidebarEdit>,
+    resets: Vec<String>,
+    /// (row, value; None: the literal back)
+    const_edits: Vec<(usize, Option<f64>)>,
+}
+
+enum SidebarEdit {
+    Apply(String),
+    Revert(usize, String),
+    HoldOn(usize),
+    HoldOff,
+    Eyedrop(String),
+    /// Fill a just-opened colour popover's palette strip.
+    Palette(u64),
+    /// Pulse a theme colour by name (None: stop).
+    PulseName(Option<String>),
 }
 
 use crate::designer::{DesignSession, PaletteEntry, Place as DesignPlace};
@@ -8827,11 +8910,11 @@ fn fab_palette_stamp(cx: &mut Cx) -> u64 {
         // repaint that never happened.
         let mut stamp = 0xcbf2_9ce4_8422_2325u64;
         for key in [
-            live_id!(color_area),
-            live_id!(color_text),
-            live_id!(color_accent),
-            live_id!(color_input),
-            live_id!(color_button),
+            id!(color_area),
+            id!(color_text),
+            id!(color_accent),
+            id!(color_input),
+            id!(color_button),
         ] {
             stamp = (stamp ^ read(key)).wrapping_mul(0x100_0000_01b3);
         }
@@ -8876,7 +8959,7 @@ impl Tweaker {
         let mut path = tree.path_to(self.uid);
         path.pop()?; // "tweaker"
         path.retain(|id| *id != LiveId(0));
-        path.push(live_id!(body));
+        path.push(id!(body));
         let found = tree.find_within(tree.root_uid(), &path);
         if found.is_empty() {
             None
@@ -11637,51 +11720,51 @@ impl Tweaker {
         // Make the sidebar part of the widget tree (under this tweaker):
         // ui find lists its rows, so the same remote agent that watches the
         // session can drive the sidebar's fields too.
-        cx.widget_tree_insert_child(self.uid, live_id!(sidebar), sidebar.clone());
+        cx.widget_tree_insert_child(self.uid, id!(sidebar), sidebar.clone());
         self.props_list_uid = sidebar
-            .child(live_id!(props_wrap))
-            .child(live_id!(props))
+            .child(id!(props_wrap))
+            .child(id!(props))
             .widget_uid()
             .0;
         self.tree_list_uid = sidebar
-            .child(live_id!(tree_wrap))
-            .child(live_id!(tree))
+            .child(id!(tree_wrap))
+            .child(id!(tree))
             .widget_uid()
             .0;
-        let tree_head = sidebar.child(live_id!(tree_wrap)).child(live_id!(tree_head));
-        self.tree_isolate_uid = tree_head.child(live_id!(isolate)).widget_uid().0;
-        self.view_center_uid = tree_head.child(live_id!(center)).widget_uid().0;
-        self.view_zoom_uid = tree_head.child(live_id!(zoom)).widget_uid().0;
-        let build_wrap = sidebar.child(live_id!(build_wrap));
-        let build_head = build_wrap.child(live_id!(build_head));
-        let place_row = build_wrap.child(live_id!(place_row));
-        let ops_row = build_wrap.child(live_id!(ops_row));
+        let tree_head = sidebar.child(id!(tree_wrap)).child(id!(tree_head));
+        self.tree_isolate_uid = tree_head.child(id!(isolate)).widget_uid().0;
+        self.view_center_uid = tree_head.child(id!(center)).widget_uid().0;
+        self.view_zoom_uid = tree_head.child(id!(zoom)).widget_uid().0;
+        let build_wrap = sidebar.child(id!(build_wrap));
+        let build_head = build_wrap.child(id!(build_head));
+        let place_row = build_wrap.child(id!(place_row));
+        let ops_row = build_wrap.child(id!(ops_row));
         self.build_uids = [
-            build_head.child(live_id!(design)).widget_uid().0,
-            build_head.child(live_id!(undo)).widget_uid().0,
-            build_head.child(live_id!(redo)).widget_uid().0,
-            build_head.child(live_id!(reset)).widget_uid().0,
-            build_head.child(live_id!(patch)).widget_uid().0,
-            place_row.child(live_id!(place_before)).widget_uid().0,
-            place_row.child(live_id!(place_inside)).widget_uid().0,
-            place_row.child(live_id!(place_after)).widget_uid().0,
-            ops_row.child(live_id!(op_delete)).widget_uid().0,
-            ops_row.child(live_id!(op_dup)).widget_uid().0,
-            ops_row.child(live_id!(op_wrap)).widget_uid().0,
-            ops_row.child(live_id!(op_up)).widget_uid().0,
-            ops_row.child(live_id!(op_down)).widget_uid().0,
-            ops_row.child(live_id!(op_out)).widget_uid().0,
+            build_head.child(id!(design)).widget_uid().0,
+            build_head.child(id!(undo)).widget_uid().0,
+            build_head.child(id!(redo)).widget_uid().0,
+            build_head.child(id!(reset)).widget_uid().0,
+            build_head.child(id!(patch)).widget_uid().0,
+            place_row.child(id!(place_before)).widget_uid().0,
+            place_row.child(id!(place_inside)).widget_uid().0,
+            place_row.child(id!(place_after)).widget_uid().0,
+            ops_row.child(id!(op_delete)).widget_uid().0,
+            ops_row.child(id!(op_dup)).widget_uid().0,
+            ops_row.child(id!(op_wrap)).widget_uid().0,
+            ops_row.child(id!(op_up)).widget_uid().0,
+            ops_row.child(id!(op_down)).widget_uid().0,
+            ops_row.child(id!(op_out)).widget_uid().0,
         ];
-        self.palette_list_uid = build_wrap.child(live_id!(palette)).widget_uid().0;
-        let filter_row = build_wrap.child(live_id!(palette_filter_row));
-        self.palette_filter_uid = filter_row.child(live_id!(palette_filter)).widget_uid().0;
-        let starred = filter_row.child(live_id!(palette_starred));
+        self.palette_list_uid = build_wrap.child(id!(palette)).widget_uid().0;
+        let filter_row = build_wrap.child(id!(palette_filter_row));
+        self.palette_filter_uid = filter_row.child(id!(palette_filter)).widget_uid().0;
+        let starred = filter_row.child(id!(palette_starred));
         self.palette_starred_uid = starred.widget_uid().0;
         set_button_fill(cx, starred, self.palette_starred_only);
         self.palette_entries.clear();
         self.shader_list_uid = sidebar
-            .child(live_id!(shader_col))
-            .child(live_id!(shader_rows))
+            .child(id!(shader_col))
+            .child(id!(shader_rows))
             .widget_uid()
             .0;
         self.sidebar = Some(sidebar);
@@ -11715,15 +11798,15 @@ impl Tweaker {
             });
             WidgetRef::script_from_value(vm, value)
         });
-        self.spread_uid = ui.child(live_id!(value)).widget_uid().0;
-        if let Some(mut field) = ui.child(live_id!(value)).borrow_mut::<FabValueInput>() {
+        self.spread_uid = ui.child(id!(value)).widget_uid().0;
+        if let Some(mut field) = ui.child(id!(value)).borrow_mut::<FabValueInput>() {
             field.set_hint(
                 Some(SPLODED_SPREAD_MIN as f64),
                 Some(SPLODED_SPREAD_MAX as f64),
                 Some(0.01),
             );
         }
-        cx.widget_tree_insert_child(self.uid, live_id!(spread_hud), ui.clone());
+        cx.widget_tree_insert_child(self.uid, id!(spread_hud), ui.clone());
         self.spread_ui = Some(ui);
     }
 
@@ -12129,8 +12212,8 @@ impl Tweaker {
         }
         let mut fields: Vec<Area> = Vec::new();
         if let Some(sidebar) = self.sidebar.as_ref() {
-            fields.push(sidebar.child(live_id!(filter_row)).child(live_id!(search)).area());
-            fields.push(sidebar.child(live_id!(prompt_row)).child(live_id!(prompt_field)).area());
+            fields.push(sidebar.child(id!(filter_row)).child(id!(search)).area());
+            fields.push(sidebar.child(id!(prompt_row)).child(id!(prompt_field)).area());
             for index in 0..3 {
                 if let Some(field) = self.spec_field(index) {
                     fields.push(field.area());
@@ -12140,8 +12223,8 @@ impl Tweaker {
         // The property rows' own inputs come and go with the selection, so
         // ask the live ones rather than keeping a list.
         for row in self.visible.iter() {
-            fields.push(row.item.child(live_id!(value)).area());
-            fields.push(row.item.child(live_id!(name_field)).area());
+            fields.push(row.item.child(id!(value)).area());
+            fields.push(row.item.child(id!(name_field)).area());
         }
         if fields.iter().any(|area| !area.is_empty() && cx.has_key_focus(*area)) {
             return true;
@@ -12202,11 +12285,11 @@ impl Tweaker {
     /// model when the selection changes under it.
     fn draw_spec(&mut self, cx: &mut Cx2d, sel: Option<&TweakPick>) {
         let Some(sidebar) = self.sidebar.clone() else { return };
-        let col = sidebar.child(live_id!(spec_col));
+        let col = sidebar.child(id!(spec_col));
         let path = sel.map(|p| self.sel_ref(cx, p.uid));
         let path_for_seed = path.clone();
 
-        col.child(live_id!(spec_for)).set_text(
+        col.child(id!(spec_for)).set_text(
             cx,
             &match (&path, sel) {
                 (Some(path), Some(sel)) => format!("{}  \u{2022}  {}", sel.ty, tail_ellipsis(path, 40)),
@@ -12236,7 +12319,7 @@ impl Tweaker {
         // the app rules header is just a header.
         for index in 1..3 {
             if let Some((head, _, _)) = self.spec_row(index) {
-                head.child(live_id!(grip)).set_visible(cx, have);
+                head.child(id!(grip)).set_visible(cx, have);
             }
         }
         {
@@ -12244,7 +12327,7 @@ impl Tweaker {
             // always-present one invites a click that does nothing, and this
             // is the only control in the tab that destroys what you wrote.
             if let Some((head, _, field)) = self.spec_row(0) {
-                let clear = head.child(live_id!(notes_clear));
+                let clear = head.child(id!(notes_clear));
                 self.spec_clear_uid = clear.widget_uid().0;
                 clear.set_visible(cx, !field.text().is_empty());
             }
@@ -12356,7 +12439,7 @@ impl Tweaker {
 
         // The extrusion readout floats over the app, outside the band.
         if let Some(ui) = self.spread_ui.as_ref() {
-            if let Some(r) = hit(cx, &ui.child(live_id!(value)), abs) {
+            if let Some(r) = hit(cx, &ui.child(id!(value)), abs) {
                 return Some(place(r, "how far the exploded layers stand apart \u{00b7} drag to scrub, wheel to extrude"));
             }
         }
@@ -12378,70 +12461,70 @@ impl Tweaker {
         {
             let item = &row.item;
             let inner: [(&[LiveId], &str); 64] = [
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(flow_seg), live_id!(f_right)], "children flow left to right"),
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(flow_seg), live_id!(f_down)], "children flow top to bottom"),
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(flow_seg), live_id!(f_over)], "children stack on top of each other"),
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(f_wrap)], "children that run out of width start a new row"),
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(ra_seg), live_id!(ra_top)], "the children of a row line up along its top"),
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(ra_seg), live_id!(ra_mid)], "the children of a row line up on its centre line"),
-                (&[live_id!(flow_col), live_id!(dir_row), live_id!(ra_seg), live_id!(ra_bottom)], "the children of a row sit on its baseline"),
-                (&[live_id!(flow_col), live_id!(gap_row), live_id!(spacing_input)], "space between the children, in points"),
-                (&[live_id!(flow_col), live_id!(gap_row), live_id!(wrap_box), live_id!(wrap_input)], "space between wrapped rows, in points"),
-                (&[live_id!(align_col), live_id!(just_row), live_id!(just_seg), live_id!(j_start)], "children gather at the start of the flow"),
-                (&[live_id!(align_col), live_id!(just_row), live_id!(just_seg), live_id!(j_mid)], "children gather in the middle of the flow"),
-                (&[live_id!(align_col), live_id!(just_row), live_id!(just_seg), live_id!(j_end)], "children gather at the end of the flow"),
-                (&[live_id!(align_col), live_id!(space_row), live_id!(space_seg), live_id!(s_between)], "the free space goes between the children"),
-                (&[live_id!(align_col), live_id!(space_row), live_id!(space_seg), live_id!(s_around)], "each child gets an equal share of free space on both sides"),
-                (&[live_id!(align_col), live_id!(space_row), live_id!(space_seg), live_id!(s_evenly)], "every gap, edges included, gets the same free space"),
-                (&[live_id!(align_col), live_id!(cross_row), live_id!(cross_seg), live_id!(c_start)], "across the flow, children sit at the start"),
-                (&[live_id!(align_col), live_id!(cross_row), live_id!(cross_seg), live_id!(c_mid)], "across the flow, children sit in the middle"),
-                (&[live_id!(align_col), live_id!(cross_row), live_id!(cross_seg), live_id!(c_end)], "across the flow, children sit at the end"),
-                (&[live_id!(ctr_col), live_id!(mode_row), live_id!(convert)], "ask the agent to change this container's type in the source \u{00b7} press again to take it back"),
-                (&[live_id!(ctr_col), live_id!(dock_row), live_id!(dock_check)], "ask the agent to put this container in a Dock as its one tab \u{00b7} untick to take the ask back"),
-                (&[live_id!(ctr_col), live_id!(name_row), live_id!(ctr_name)], "name this container so its children can size in cqw / cqh of it"),
-                (&[live_id!(abs_col), live_id!(abs_check)], "take it out of the flow and place it at x, y in its parent"),
-                (&[live_id!(abs_col), live_id!(abs_xy), live_id!(abs_x)], "points from the parent's left"),
-                (&[live_id!(abs_col), live_id!(abs_xy), live_id!(abs_y)], "points from the parent's top"),
-                (&[live_id!(align_col), live_id!(just_row), live_id!(just_seg), live_id!(j_stretch)], "each cell's child stretches across its column"),
-                (&[live_id!(align_col), live_id!(cross_row), live_id!(cross_seg), live_id!(c_stretch)], "each cell's child stretches down its row"),
-                (&[live_id!(grid_col), live_id!(cols_row), live_id!(cols_in)], "the columns, as CSS \u{00b7} 70px 20% 1fr minmax(60px, 1fr) repeat(2, minmax(50px, 1fr))"),
-                (&[live_id!(grid_col), live_id!(rows_row), live_id!(rows_in)], "the rows, as CSS \u{00b7} 48px 1fr minmax(40px, auto-fit)"),
-                (&[live_id!(grid_col), live_id!(gaps_row), live_id!(gap_col)], "space between columns, in points"),
-                (&[live_id!(grid_col), live_id!(gaps_row), live_id!(gap_row_in)], "space between rows, in points"),
-                (&[live_id!(grid_col), live_id!(fill_row), live_id!(fill_seg), live_id!(f_rows)], "children without a place fill each row before the next"),
-                (&[live_id!(grid_col), live_id!(fill_row), live_id!(fill_seg), live_id!(f_cols)], "children without a place fill each column before the next"),
-                (&[live_id!(grid_col), live_id!(areas_row), live_id!(areas_in)], "named areas: one row per / and a . for an empty cell \u{00b7} hero hero . / . . ."),
-                (&[live_id!(cell_col), live_id!(place_row), live_id!(cell_c)], "the column it starts in, from 1 \u{00b7} 0 lets the fill order place it"),
-                (&[live_id!(cell_col), live_id!(place_row), live_id!(cell_r)], "the row it starts in, from 1 \u{00b7} 0 lets the fill order place it"),
-                (&[live_id!(cell_col), live_id!(span_row), live_id!(cell_cs)], "how many columns it spans \u{00b7} 0 for one"),
-                (&[live_id!(cell_col), live_id!(span_row), live_id!(cell_rs)], "how many rows it spans \u{00b7} 0 for one"),
-                (&[live_id!(cell_col), live_id!(area_row), live_id!(cell_area)], "the named area it fills, from the grid's areas"),
-                (&[live_id!(link)], "one value for all four sides"),
-                (&[live_id!(size_col), live_id!(w_row), live_id!(w_seg), live_id!(w_fill)], "width: fill whatever the parent leaves"),
-                (&[live_id!(size_col), live_id!(w_row), live_id!(w_seg), live_id!(w_fit)], "width: fit the content"),
-                (&[live_id!(size_col), live_id!(w_row), live_id!(w_seg), live_id!(w_fix)], "width: a fixed size, in points"),
-                (&[live_id!(size_col), live_id!(w_row), live_id!(w_input)], "the width \u{00b7} a number, or a size such as 50% or calc(100% - 20px)"),
-                (&[live_id!(size_col), live_id!(h_row), live_id!(h_seg), live_id!(h_fill)], "height: fill whatever the parent leaves"),
-                (&[live_id!(size_col), live_id!(h_row), live_id!(h_seg), live_id!(h_fit)], "height: fit the content"),
-                (&[live_id!(size_col), live_id!(h_row), live_id!(h_seg), live_id!(h_fix)], "height: a fixed size, in points"),
-                (&[live_id!(size_col), live_id!(h_row), live_id!(h_input)], "the height \u{00b7} a number, or a size such as 50% or calc(100% - 20px)"),
-                (&[live_id!(size_col), live_id!(w_clamp), live_id!(w_min)], "never narrower than this \u{00b7} empty for no bound"),
-                (&[live_id!(size_col), live_id!(w_clamp), live_id!(w_max)], "never wider than this \u{00b7} empty for no bound"),
-                (&[live_id!(size_col), live_id!(h_clamp), live_id!(h_min)], "never shorter than this \u{00b7} empty for no bound"),
-                (&[live_id!(size_col), live_id!(h_clamp), live_id!(h_max)], "never taller than this \u{00b7} empty for no bound"),
-                (&[live_id!(size_col), live_id!(w_grow), live_id!(w_weight)], "its share of the free width against its siblings"),
-                (&[live_id!(size_col), live_id!(w_grow), live_id!(w_shrink)], "how readily it gives up width when there is too little \u{00b7} 0 never"),
-                (&[live_id!(size_col), live_id!(w_basis), live_id!(w_basis_in)], "the width it starts from before the free space is shared"),
-                (&[live_id!(size_col), live_id!(h_grow), live_id!(h_weight)], "its share of the free height against its siblings"),
-                (&[live_id!(size_col), live_id!(h_grow), live_id!(h_shrink)], "how readily it gives up height when there is too little \u{00b7} 0 never"),
-                (&[live_id!(size_col), live_id!(h_basis), live_id!(h_basis_in)], "the height it starts from before the free space is shared"),
-                (&[live_id!(size_col), live_id!(aspect_row), live_id!(aspect_in)], "width over height \u{00b7} 1.5 or 3:2 \u{00b7} empty for none"),
-                (&[live_id!(box_col), live_id!(top_row), live_id!(leg_top)], "the top side, in points"),
-                (&[live_id!(box_col), live_id!(mid_row), live_id!(leg_left)], "the left side, in points"),
-                (&[live_id!(box_col), live_id!(mid_row), live_id!(leg_right)], "the right side, in points"),
-                (&[live_id!(box_col), live_id!(bot_row), live_id!(leg_bottom)], "the bottom side, in points"),
-                (&[live_id!(tname_wrap), live_id!(tname)], "ask the agent to give this widget a name in the source"),
-                (&[live_id!(value)], "the value \u{00b7} drag to scrub, double-click the label to reset"),
+                (&[id!(flow_col), id!(dir_row), id!(flow_seg), id!(f_right)], "children flow left to right"),
+                (&[id!(flow_col), id!(dir_row), id!(flow_seg), id!(f_down)], "children flow top to bottom"),
+                (&[id!(flow_col), id!(dir_row), id!(flow_seg), id!(f_over)], "children stack on top of each other"),
+                (&[id!(flow_col), id!(dir_row), id!(f_wrap)], "children that run out of width start a new row"),
+                (&[id!(flow_col), id!(dir_row), id!(ra_seg), id!(ra_top)], "the children of a row line up along its top"),
+                (&[id!(flow_col), id!(dir_row), id!(ra_seg), id!(ra_mid)], "the children of a row line up on its centre line"),
+                (&[id!(flow_col), id!(dir_row), id!(ra_seg), id!(ra_bottom)], "the children of a row sit on its baseline"),
+                (&[id!(flow_col), id!(gap_row), id!(spacing_input)], "space between the children, in points"),
+                (&[id!(flow_col), id!(gap_row), id!(wrap_box), id!(wrap_input)], "space between wrapped rows, in points"),
+                (&[id!(align_col), id!(just_row), id!(just_seg), id!(j_start)], "children gather at the start of the flow"),
+                (&[id!(align_col), id!(just_row), id!(just_seg), id!(j_mid)], "children gather in the middle of the flow"),
+                (&[id!(align_col), id!(just_row), id!(just_seg), id!(j_end)], "children gather at the end of the flow"),
+                (&[id!(align_col), id!(space_row), id!(space_seg), id!(s_between)], "the free space goes between the children"),
+                (&[id!(align_col), id!(space_row), id!(space_seg), id!(s_around)], "each child gets an equal share of free space on both sides"),
+                (&[id!(align_col), id!(space_row), id!(space_seg), id!(s_evenly)], "every gap, edges included, gets the same free space"),
+                (&[id!(align_col), id!(cross_row), id!(cross_seg), id!(c_start)], "across the flow, children sit at the start"),
+                (&[id!(align_col), id!(cross_row), id!(cross_seg), id!(c_mid)], "across the flow, children sit in the middle"),
+                (&[id!(align_col), id!(cross_row), id!(cross_seg), id!(c_end)], "across the flow, children sit at the end"),
+                (&[id!(ctr_col), id!(mode_row), id!(convert)], "ask the agent to change this container's type in the source \u{00b7} press again to take it back"),
+                (&[id!(ctr_col), id!(dock_row), id!(dock_check)], "ask the agent to put this container in a Dock as its one tab \u{00b7} untick to take the ask back"),
+                (&[id!(ctr_col), id!(name_row), id!(ctr_name)], "name this container so its children can size in cqw / cqh of it"),
+                (&[id!(abs_col), id!(abs_check)], "take it out of the flow and place it at x, y in its parent"),
+                (&[id!(abs_col), id!(abs_xy), id!(abs_x)], "points from the parent's left"),
+                (&[id!(abs_col), id!(abs_xy), id!(abs_y)], "points from the parent's top"),
+                (&[id!(align_col), id!(just_row), id!(just_seg), id!(j_stretch)], "each cell's child stretches across its column"),
+                (&[id!(align_col), id!(cross_row), id!(cross_seg), id!(c_stretch)], "each cell's child stretches down its row"),
+                (&[id!(grid_col), id!(cols_row), id!(cols_in)], "the columns, as CSS \u{00b7} 70px 20% 1fr minmax(60px, 1fr) repeat(2, minmax(50px, 1fr))"),
+                (&[id!(grid_col), id!(rows_row), id!(rows_in)], "the rows, as CSS \u{00b7} 48px 1fr minmax(40px, auto-fit)"),
+                (&[id!(grid_col), id!(gaps_row), id!(gap_col)], "space between columns, in points"),
+                (&[id!(grid_col), id!(gaps_row), id!(gap_row_in)], "space between rows, in points"),
+                (&[id!(grid_col), id!(fill_row), id!(fill_seg), id!(f_rows)], "children without a place fill each row before the next"),
+                (&[id!(grid_col), id!(fill_row), id!(fill_seg), id!(f_cols)], "children without a place fill each column before the next"),
+                (&[id!(grid_col), id!(areas_row), id!(areas_in)], "named areas: one row per / and a . for an empty cell \u{00b7} hero hero . / . . ."),
+                (&[id!(cell_col), id!(place_row), id!(cell_c)], "the column it starts in, from 1 \u{00b7} 0 lets the fill order place it"),
+                (&[id!(cell_col), id!(place_row), id!(cell_r)], "the row it starts in, from 1 \u{00b7} 0 lets the fill order place it"),
+                (&[id!(cell_col), id!(span_row), id!(cell_cs)], "how many columns it spans \u{00b7} 0 for one"),
+                (&[id!(cell_col), id!(span_row), id!(cell_rs)], "how many rows it spans \u{00b7} 0 for one"),
+                (&[id!(cell_col), id!(area_row), id!(cell_area)], "the named area it fills, from the grid's areas"),
+                (&[id!(link)], "one value for all four sides"),
+                (&[id!(size_col), id!(w_row), id!(w_seg), id!(w_fill)], "width: fill whatever the parent leaves"),
+                (&[id!(size_col), id!(w_row), id!(w_seg), id!(w_fit)], "width: fit the content"),
+                (&[id!(size_col), id!(w_row), id!(w_seg), id!(w_fix)], "width: a fixed size, in points"),
+                (&[id!(size_col), id!(w_row), id!(w_input)], "the width \u{00b7} a number, or a size such as 50% or calc(100% - 20px)"),
+                (&[id!(size_col), id!(h_row), id!(h_seg), id!(h_fill)], "height: fill whatever the parent leaves"),
+                (&[id!(size_col), id!(h_row), id!(h_seg), id!(h_fit)], "height: fit the content"),
+                (&[id!(size_col), id!(h_row), id!(h_seg), id!(h_fix)], "height: a fixed size, in points"),
+                (&[id!(size_col), id!(h_row), id!(h_input)], "the height \u{00b7} a number, or a size such as 50% or calc(100% - 20px)"),
+                (&[id!(size_col), id!(w_clamp), id!(w_min)], "never narrower than this \u{00b7} empty for no bound"),
+                (&[id!(size_col), id!(w_clamp), id!(w_max)], "never wider than this \u{00b7} empty for no bound"),
+                (&[id!(size_col), id!(h_clamp), id!(h_min)], "never shorter than this \u{00b7} empty for no bound"),
+                (&[id!(size_col), id!(h_clamp), id!(h_max)], "never taller than this \u{00b7} empty for no bound"),
+                (&[id!(size_col), id!(w_grow), id!(w_weight)], "its share of the free width against its siblings"),
+                (&[id!(size_col), id!(w_grow), id!(w_shrink)], "how readily it gives up width when there is too little \u{00b7} 0 never"),
+                (&[id!(size_col), id!(w_basis), id!(w_basis_in)], "the width it starts from before the free space is shared"),
+                (&[id!(size_col), id!(h_grow), id!(h_weight)], "its share of the free height against its siblings"),
+                (&[id!(size_col), id!(h_grow), id!(h_shrink)], "how readily it gives up height when there is too little \u{00b7} 0 never"),
+                (&[id!(size_col), id!(h_basis), id!(h_basis_in)], "the height it starts from before the free space is shared"),
+                (&[id!(size_col), id!(aspect_row), id!(aspect_in)], "width over height \u{00b7} 1.5 or 3:2 \u{00b7} empty for none"),
+                (&[id!(box_col), id!(top_row), id!(leg_top)], "the top side, in points"),
+                (&[id!(box_col), id!(mid_row), id!(leg_left)], "the left side, in points"),
+                (&[id!(box_col), id!(mid_row), id!(leg_right)], "the right side, in points"),
+                (&[id!(box_col), id!(bot_row), id!(leg_bottom)], "the bottom side, in points"),
+                (&[id!(tname_wrap), id!(tname)], "ask the agent to give this widget a name in the source"),
+                (&[id!(value)], "the value \u{00b7} drag to scrub, double-click the label to reset"),
             ];
             for (path, text) in inner {
                 let mut w = item.clone();
@@ -12471,59 +12554,59 @@ impl Tweaker {
             return Some(tip);
         }
         let chrome: [(&[LiveId], &str); 53] = [
-            (&[live_id!(build_wrap), live_id!(palette_filter_row), live_id!(palette_starred)], "show the starred widgets only \u{00b7} star one with the \u{2606} on its row"),
-            (&[live_id!(theme_head), live_id!(theme_pick_row), live_id!(eq_fold)], "mix several themes into one \u{00b7} a weight each, and the app wears what they average to"),
-            (&[live_id!(theme_head), live_id!(eq_body), live_id!(eq_appearance_row), live_id!(eq_dark)], "mix the dark themes \u{00b7} a mix never crosses dark and light"),
-            (&[live_id!(theme_head), live_id!(eq_body), live_id!(eq_appearance_row), live_id!(eq_light)], "mix the light themes \u{00b7} a mix never crosses dark and light"),
-            (&[live_id!(theme_head), live_id!(eq_body), live_id!(eq_appearance_row), live_id!(eq_absolute)], "every weight is its own \u{00b7} turning one up puts more of that theme in"),
-            (&[live_id!(theme_head), live_id!(eq_body), live_id!(eq_appearance_row), live_id!(eq_relative)], "the weights share a hundred parts \u{00b7} turning one up takes from the rest"),
-            (&[live_id!(theme_head), live_id!(eq_body), live_id!(eq_appearance_row), live_id!(eq_random)], "a mix nobody planned \u{00b7} the same press from the same place is the same mix"),
-            (&[live_id!(theme_head), live_id!(theme_pick_row), live_id!(tb_fold)], "grow a whole theme from one colour you like \u{00b7} palette, spacing and type together"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_count_row), live_id!(tb_count_1)], "one colour: the primary alone on a grey page \u{00b7} Lightness still moves the page, Saturation has nothing to colour"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_count_row), live_id!(tb_count_2)], "two colours: the primary on its surface \u{00b7} the other accents are shades of the primary"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_count_row), live_id!(tb_count_3)], "three colours: no tertiary to find \u{00b7} it is a shade of the primary"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_count_row), live_id!(tb_count_4)], "four colours: every one of them your choice \u{00b7} a colour hidden by fewer comes back here"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_seed_row), live_id!(tb_color_0), live_id!(tb_color)], "the primary \u{00b7} touching any of the four makes the palette your own and grows the row below from that colour"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_seed_row), live_id!(tb_color_1), live_id!(tb_color)], "the secondary \u{00b7} touching any of the four makes the palette your own and grows the row below from that colour"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_seed_row), live_id!(tb_color_2), live_id!(tb_color)], "the tertiary \u{00b7} touching any of the four makes the palette your own and grows the row below from that colour"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_seed_row), live_id!(tb_color_3), live_id!(tb_color)], "the surface \u{00b7} the page wears its hue, as much of it as Saturation says"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_count_row), live_id!(tb_adjust)], "lay a palette off the book, or one of your own, round the colour you picked \u{00b7} off, it is shown in its own colours and pressing it replaces yours"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_rows), live_id!(tb_text_color_row), live_id!(tb_text_color)], "which of the palette's colours the words are tinted from \u{00b7} Text tint says how much of it; None is text with no colour in it"),
-            (&[live_id!(theme_head), live_id!(tb_body), live_id!(tb_count_row), live_id!(tb_random)], "roll all four colours: a theme nobody planned \u{00b7} the same press from the same place is the same theme"),
-            (&[live_id!(filter_row), live_id!(search)], "filter the properties by name \u{00b7} or search them, with the magnifier"),
-            (&[live_id!(filter_row), live_id!(find)], "search instead of filter: every row stays, the hits are counted \u{00b7} F3 next, Shift+F3 previous"),
-            (&[live_id!(filter_row), live_id!(nav), live_id!(prev)], "the previous hit (Shift+F3)"),
-            (&[live_id!(filter_row), live_id!(nav), live_id!(next)], "the next hit (F3)"),
-            (&[live_id!(filter_row), live_id!(select)], "hand the mouse back to the app: its buttons work, the selection stays"),
-            (&[live_id!(filter_row), live_id!(sploded)], "explode the widget tree into layers \u{00b7} wheel extrudes, drag orbits"),
-            (&[live_id!(tab_row), live_id!(tab_props)], "the selection's properties, edited live"),
-            (&[live_id!(tab_row), live_id!(tab_shader)], "the selection's draw layers: preview, source, states"),
-            (&[live_id!(tab_row), live_id!(tab_tree)], "the widget tree: isolate a branch, centre, zoom"),
-            (&[live_id!(tab_row), live_id!(tab_theme)], "the theme's colours and values, edited live everywhere"),
-            (&[live_id!(tab_row), live_id!(tab_spec)], "notes and rules about the selection, and rules for the whole app"),
-            (&[live_id!(tab_row), live_id!(tab_props_i)], "Props: the selection's properties, edited live"),
-            (&[live_id!(tab_row), live_id!(tab_shader_i)], "Shader: the selection's draw layers: preview, source, states"),
-            (&[live_id!(tab_row), live_id!(tab_tree_i)], "Tree: the widget tree: isolate a branch, centre, zoom"),
-            (&[live_id!(tab_row), live_id!(tab_theme_i)], "Theme: the theme's colours and values, edited live everywhere"),
-            (&[live_id!(tab_row), live_id!(tab_spec_i)], "Spec: notes and rules about the selection, and rules for the whole app"),
-            (&[live_id!(tab_row), live_id!(tab_build_i)], "Build: the designer: palette, structure, patch"),
-            (&[live_id!(tab_row), live_id!(tab_motion)], "every running tween on a timeline: scrub, pause, speed"),
-            (&[live_id!(tab_row), live_id!(tab_motion_i)], "Motion: every running tween on a timeline: scrub, pause, speed"),
-            (&[live_id!(tree_wrap), live_id!(tree_head), live_id!(isolate)], "show only the selection and what is inside it"),
-            (&[live_id!(tree_wrap), live_id!(tree_head), live_id!(center)], "keep the view centred on the selection"),
-            (&[live_id!(tree_wrap), live_id!(tree_head), live_id!(zoom)], "magnify the app view \u{00b7} 1 is life size"),
-            (&[live_id!(shader_col), live_id!(src_fold)], "show the shader's source \u{00b7} Ctrl+Enter applies an edit"),
-            (&[live_id!(shader_col), live_id!(states_row), live_id!(states_pause)], "pause the animated state previews"),
-            (&[live_id!(spec_col), live_id!(notes_head), live_id!(notes_clear)], "empty the notes"),
-            (&[live_id!(spec_col), live_id!(rules_head), live_id!(grip)], "drag to share the tab's height between the fields"),
-            (&[live_id!(spec_col), live_id!(app_head), live_id!(grip)], "drag to share the tab's height between the fields"),
-            (&[live_id!(prompt_row), live_id!(prompt_field)], "tell the agent what should change about the selection"),
-            (&[live_id!(prompt_row), live_id!(prompt_bar), live_id!(queue)], "hold this message for the next send (Alt+Enter)"),
-            (&[live_id!(prompt_row), live_id!(prompt_bar), live_id!(send)], "send to the agent now (Ctrl+Enter)"),
-            (&[live_id!(ident_footer), live_id!(scope_row), live_id!(scope_line), live_id!(scope_this)], "edits change this instance only"),
-            (&[live_id!(ident_footer), live_id!(scope_row), live_id!(scope_line), live_id!(scope_all)], "edits change the type, so every widget of this type"),
-            (&[live_id!(ident_footer), live_id!(scope_row), live_id!(scope_line), live_id!(scope_isolated)], "keep 'all' inside the isolated branch"),
-            (&[live_id!(ident_footer), live_id!(path_row), live_id!(path_label)], "the selection's address \u{00b7} click copies it"),
+            (&[id!(build_wrap), id!(palette_filter_row), id!(palette_starred)], "show the starred widgets only \u{00b7} star one with the \u{2606} on its row"),
+            (&[id!(theme_head), id!(theme_pick_row), id!(eq_fold)], "mix several themes into one \u{00b7} a weight each, and the app wears what they average to"),
+            (&[id!(theme_head), id!(eq_body), id!(eq_appearance_row), id!(eq_dark)], "mix the dark themes \u{00b7} a mix never crosses dark and light"),
+            (&[id!(theme_head), id!(eq_body), id!(eq_appearance_row), id!(eq_light)], "mix the light themes \u{00b7} a mix never crosses dark and light"),
+            (&[id!(theme_head), id!(eq_body), id!(eq_appearance_row), id!(eq_absolute)], "every weight is its own \u{00b7} turning one up puts more of that theme in"),
+            (&[id!(theme_head), id!(eq_body), id!(eq_appearance_row), id!(eq_relative)], "the weights share a hundred parts \u{00b7} turning one up takes from the rest"),
+            (&[id!(theme_head), id!(eq_body), id!(eq_appearance_row), id!(eq_random)], "a mix nobody planned \u{00b7} the same press from the same place is the same mix"),
+            (&[id!(theme_head), id!(theme_pick_row), id!(tb_fold)], "grow a whole theme from one colour you like \u{00b7} palette, spacing and type together"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_count_row), id!(tb_count_1)], "one colour: the primary alone on a grey page \u{00b7} Lightness still moves the page, Saturation has nothing to colour"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_count_row), id!(tb_count_2)], "two colours: the primary on its surface \u{00b7} the other accents are shades of the primary"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_count_row), id!(tb_count_3)], "three colours: no tertiary to find \u{00b7} it is a shade of the primary"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_count_row), id!(tb_count_4)], "four colours: every one of them your choice \u{00b7} a colour hidden by fewer comes back here"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_seed_row), id!(tb_color_0), id!(tb_color)], "the primary \u{00b7} touching any of the four makes the palette your own and grows the row below from that colour"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_seed_row), id!(tb_color_1), id!(tb_color)], "the secondary \u{00b7} touching any of the four makes the palette your own and grows the row below from that colour"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_seed_row), id!(tb_color_2), id!(tb_color)], "the tertiary \u{00b7} touching any of the four makes the palette your own and grows the row below from that colour"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_seed_row), id!(tb_color_3), id!(tb_color)], "the surface \u{00b7} the page wears its hue, as much of it as Saturation says"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_count_row), id!(tb_adjust)], "lay a palette off the book, or one of your own, round the colour you picked \u{00b7} off, it is shown in its own colours and pressing it replaces yours"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_rows), id!(tb_text_color_row), id!(tb_text_color)], "which of the palette's colours the words are tinted from \u{00b7} Text tint says how much of it; None is text with no colour in it"),
+            (&[id!(theme_head), id!(tb_body), id!(tb_count_row), id!(tb_random)], "roll all four colours: a theme nobody planned \u{00b7} the same press from the same place is the same theme"),
+            (&[id!(filter_row), id!(search)], "filter the properties by name \u{00b7} or search them, with the magnifier"),
+            (&[id!(filter_row), id!(find)], "search instead of filter: every row stays, the hits are counted \u{00b7} F3 next, Shift+F3 previous"),
+            (&[id!(filter_row), id!(nav), id!(prev)], "the previous hit (Shift+F3)"),
+            (&[id!(filter_row), id!(nav), id!(next)], "the next hit (F3)"),
+            (&[id!(filter_row), id!(select)], "hand the mouse back to the app: its buttons work, the selection stays"),
+            (&[id!(filter_row), id!(sploded)], "explode the widget tree into layers \u{00b7} wheel extrudes, drag orbits"),
+            (&[id!(tab_row), id!(tab_props)], "the selection's properties, edited live"),
+            (&[id!(tab_row), id!(tab_shader)], "the selection's draw layers: preview, source, states"),
+            (&[id!(tab_row), id!(tab_tree)], "the widget tree: isolate a branch, centre, zoom"),
+            (&[id!(tab_row), id!(tab_theme)], "the theme's colours and values, edited live everywhere"),
+            (&[id!(tab_row), id!(tab_spec)], "notes and rules about the selection, and rules for the whole app"),
+            (&[id!(tab_row), id!(tab_props_i)], "Props: the selection's properties, edited live"),
+            (&[id!(tab_row), id!(tab_shader_i)], "Shader: the selection's draw layers: preview, source, states"),
+            (&[id!(tab_row), id!(tab_tree_i)], "Tree: the widget tree: isolate a branch, centre, zoom"),
+            (&[id!(tab_row), id!(tab_theme_i)], "Theme: the theme's colours and values, edited live everywhere"),
+            (&[id!(tab_row), id!(tab_spec_i)], "Spec: notes and rules about the selection, and rules for the whole app"),
+            (&[id!(tab_row), id!(tab_build_i)], "Build: the designer: palette, structure, patch"),
+            (&[id!(tab_row), id!(tab_motion)], "every running tween on a timeline: scrub, pause, speed"),
+            (&[id!(tab_row), id!(tab_motion_i)], "Motion: every running tween on a timeline: scrub, pause, speed"),
+            (&[id!(tree_wrap), id!(tree_head), id!(isolate)], "show only the selection and what is inside it"),
+            (&[id!(tree_wrap), id!(tree_head), id!(center)], "keep the view centred on the selection"),
+            (&[id!(tree_wrap), id!(tree_head), id!(zoom)], "magnify the app view \u{00b7} 1 is life size"),
+            (&[id!(shader_col), id!(src_fold)], "show the shader's source \u{00b7} Ctrl+Enter applies an edit"),
+            (&[id!(shader_col), id!(states_row), id!(states_pause)], "pause the animated state previews"),
+            (&[id!(spec_col), id!(notes_head), id!(notes_clear)], "empty the notes"),
+            (&[id!(spec_col), id!(rules_head), id!(grip)], "drag to share the tab's height between the fields"),
+            (&[id!(spec_col), id!(app_head), id!(grip)], "drag to share the tab's height between the fields"),
+            (&[id!(prompt_row), id!(prompt_field)], "tell the agent what should change about the selection"),
+            (&[id!(prompt_row), id!(prompt_bar), id!(queue)], "hold this message for the next send (Alt+Enter)"),
+            (&[id!(prompt_row), id!(prompt_bar), id!(send)], "send to the agent now (Ctrl+Enter)"),
+            (&[id!(ident_footer), id!(scope_row), id!(scope_line), id!(scope_this)], "edits change this instance only"),
+            (&[id!(ident_footer), id!(scope_row), id!(scope_line), id!(scope_all)], "edits change the type, so every widget of this type"),
+            (&[id!(ident_footer), id!(scope_row), id!(scope_line), id!(scope_isolated)], "keep 'all' inside the isolated branch"),
+            (&[id!(ident_footer), id!(path_row), id!(path_label)], "the selection's address \u{00b7} click copies it"),
         ];
         for (path, text) in chrome {
             let mut w = sidebar.clone();
@@ -12537,9 +12620,9 @@ impl Tweaker {
         // The target label's tip is the selection's, not a fixed line.
         if !self.target_tip.is_empty() {
             let label = sidebar
-                .child(live_id!(prompt_row))
-                .child(live_id!(prompt_bar))
-                .child(live_id!(target_wrap));
+                .child(id!(prompt_row))
+                .child(id!(prompt_bar))
+                .child(id!(target_wrap));
             if let Some(r) = hit(cx, &label, abs) {
                 return Some(place(r, &self.target_tip));
             }
@@ -12552,11 +12635,11 @@ impl Tweaker {
     /// lower rows, the splitter; the box is the flex row that shares the
     /// tab's height; the field is the TextInput inside it.
     fn spec_row(&self, index: usize) -> Option<(WidgetRef, WidgetRef, WidgetRef)> {
-        let col = self.sidebar.as_ref()?.child(live_id!(spec_col));
+        let col = self.sidebar.as_ref()?.child(id!(spec_col));
         let (head, bx, field) = match index {
-            0 => (live_id!(notes_head), live_id!(notes_box), live_id!(spec_notes)),
-            1 => (live_id!(rules_head), live_id!(rules_box), live_id!(spec_rules)),
-            _ => (live_id!(app_head), live_id!(app_box), live_id!(spec_app)),
+            0 => (id!(notes_head), id!(notes_box), id!(spec_notes)),
+            1 => (id!(rules_head), id!(rules_box), id!(spec_rules)),
+            _ => (id!(app_head), id!(app_box), id!(spec_app)),
         };
         let bx = col.child(bx);
         Some((col.child(head), bx.clone(), bx.child(field)))
@@ -12634,9 +12717,9 @@ impl Tweaker {
     fn spec_clear_notes(&mut self, cx: &mut Cx) {
         let Some(sidebar) = self.sidebar.clone() else { return };
         sidebar
-            .child(live_id!(spec_col))
-            .child(live_id!(notes_box))
-            .child(live_id!(spec_notes))
+            .child(id!(spec_col))
+            .child(id!(notes_box))
+            .child(id!(spec_notes))
             .set_text(cx, "");
         let path = self.note_key_shown.clone();
         if !path.is_empty() {
@@ -12667,7 +12750,7 @@ impl Tweaker {
     /// caret is in a property field.
     fn prompt_field_focused(&self, cx: &Cx) -> bool {
         let Some(sidebar) = self.sidebar.as_ref() else { return false };
-        let area = sidebar.child(live_id!(prompt_row)).child(live_id!(prompt_field)).area();
+        let area = sidebar.child(id!(prompt_row)).child(id!(prompt_field)).area();
         !area.is_empty() && cx.has_key_focus(area)
     }
 
@@ -12675,7 +12758,7 @@ impl Tweaker {
     /// instead of moving the caret.
     fn prompt_field_empty(&self) -> bool {
         let Some(sidebar) = self.sidebar.as_ref() else { return false };
-        sidebar.child(live_id!(prompt_row)).child(live_id!(prompt_field)).text().is_empty()
+        sidebar.child(id!(prompt_row)).child(id!(prompt_field)).text().is_empty()
     }
 
     /// Which widget a send is ABOUT. One box serves every widget, so the
@@ -12694,7 +12777,7 @@ impl Tweaker {
     /// the caret is in it; the session is the truth across redraws.
     fn prompt_sync_text(&mut self, cx: &mut Cx) {
         let Some(sidebar) = self.sidebar.clone() else { return };
-        let field = sidebar.child(live_id!(prompt_row)).child(live_id!(prompt_field));
+        let field = sidebar.child(id!(prompt_row)).child(id!(prompt_field));
         if field.area() == Area::Empty {
             return;
         }
@@ -12845,7 +12928,7 @@ impl Tweaker {
             text
         };
         if let Some(sidebar) = self.sidebar.clone() {
-            let field = sidebar.child(live_id!(prompt_row)).child(live_id!(prompt_field));
+            let field = sidebar.child(id!(prompt_row)).child(id!(prompt_field));
             field.set_text(cx, &text);
         }
         self.redraw_sidebar(cx);
@@ -13485,7 +13568,7 @@ impl Tweaker {
         if !hits.is_empty() {
             let target = hits[self.search_hit % hits.len()];
             if let Some(sidebar) = self.sidebar.as_ref() {
-                let list_ref = sidebar.child(live_id!(props_wrap)).child(live_id!(props));
+                let list_ref = sidebar.child(id!(props_wrap)).child(id!(props));
                 {
                     if let Some(mut list) = list_ref.borrow_mut::<PortalList>() {
                         list.set_first_id_and_scroll(target, 0.0);
@@ -13739,630 +13822,17 @@ impl Tweaker {
         self.ensure_sidebar(cx);
         let sidebar = self.sidebar.as_ref().unwrap().clone();
 
-        if self.panel_tab == PanelTab::Theme {
-            let colours = self.rows.iter().filter(|r| r.kind == RowKind::Color).count();
-            let footer = sidebar.child(live_id!(ident_footer));
-            footer.child(live_id!(title_label)).set_visible(cx, true);
-            footer
-                .child(live_id!(title_label))
-                .set_text(cx, &format!("Theme  \u{2022}  {colours} colours  \u{2022}  {} values", self.rows.len() - colours));
-            let site = self.theme_site.split(':').next().unwrap_or("").to_string();
-            footer.child(live_id!(path_row)).child(live_id!(path_label)).set_text(cx, &site);
-            self.target_line = format!("target {site}");
-            self.target_tip = format!("edits are written to {site}");
-            footer.child(live_id!(scope_row)).set_visible(cx, false);
-        } else {
-            sidebar.child(live_id!(ident_footer)).child(live_id!(scope_row)).set_visible(cx, sel.is_some());
-        }
-        match sel {
-            _ if self.panel_tab == PanelTab::Theme => {}
-            Some(sel) => {
-                // The title line used to say "Label - 29 props": a row of
-                // the footer spent on a count nobody acts on. It now shows
-                // only while the exploded view is up, and then only the depth
-                // readout -- which plane the selection sits on ("is it
-                // stacked deep, or is the z-step just insane?").
-                let depth = if cx.sploded_active() {
-                    cx.sploded_depth_of(sel.uid)
-                        .map(|level| format!("L{level}/{}", cx.sploded_max_level()))
-                } else {
-                    None
-                };
-                let title = sidebar.child(live_id!(ident_footer)).child(live_id!(title_label));
-                title.set_visible(cx, depth.is_some());
-                if let Some(depth) = depth {
-                    title.set_text(cx, &depth);
-                }
-                let now = cx.seconds_since_app_start();
-                let shown_path = if now < self.footer_copied_until {
-                    // The click's receipt, in place of the path it copied.
-                    self.next_frame = cx.new_next_frame();
-                    "path copied to the clipboard".to_string()
-                } else {
-                    // The footer shows the REFERENCE itself, not a prettier
-                    // rendering of it: this line is what the click copies,
-                    // and two spellings of one thing is how a person ends up
-                    // pasting something the tools do not accept. Only the
-                    // head is clipped, so the tail — the part that says which
-                    // widget — always survives.
-                    let reference = self.sel_ref(cx, sel.uid);
-                    tail_ellipsis(&reference, 48)
-                };
-                sidebar
-                    .child(live_id!(ident_footer))
-                    .child(live_id!(path_row))
-                    .child(live_id!(path_label))
-                    .set_text(cx, &shown_path);
-                {
-                    let all = session().lock().unwrap().scope_all;
-                    let row = sidebar.child(live_id!(ident_footer)).child(live_id!(scope_row));
-                    row.child(live_id!(scope_line)).child(live_id!(scope_this)).set_text(cx, "this");
-                    row.child(live_id!(scope_line)).child(live_id!(scope_all)).set_text(cx, &format!("all {}s", sel.ty));
-                    set_button_fill(cx, row.child(live_id!(scope_line)).child(live_id!(scope_this)), !all);
-                    set_button_fill(cx, row.child(live_id!(scope_line)).child(live_id!(scope_all)), all);
-                    // The modifier: confine an `all` fan-out to the isolated
-                    // branch. Lit when it is ON and there is an isolation for
-                    // it to be on ABOUT; the label greys when there is not,
-                    // so a dark button is never ambiguous between "off" and
-                    // "nothing here to act on".
-                    let isolating = self.tree_isolate && self.isolate_uid != 0;
-                    let on = !session().lock().unwrap().scope_unconfined;
-                    let confined = isolating && on;
-                    {
-                        let btn = row.child(live_id!(scope_line)).child(live_id!(scope_isolated));
-                        set_button_fill(cx, btn.clone(), confined);
-                        let color: Vec4f = if isolating && all {
-                            vec4(0.92, 0.92, 0.94, 1.0)
-                        } else {
-                            vec4(0.42, 0.42, 0.45, 1.0)
-                        };
-                        if let Some(mut btn) = btn.borrow_mut::<Button>() {
-                            btn.draw_text.color = color;
-                        };
-                    }
-                    let widget = cx.widget_tree().widget(WidgetUid(sel.uid));
-                    // Same three-way answer the apply itself gives: a
-                    // confined "all" does not touch the type's definition,
-                    // so the footer must not promise that it does.
-                    let root = cx.widget_tree().widget(WidgetUid(self.isolate_uid));
-                    let origin = if widget.is_empty() {
-                        String::new()
-                    } else if all && confined && !root.is_empty() {
-                        source_origin(cx, &root)
-                    } else if all {
-                        type_origin(cx, &widget)
-                    } else {
-                        source_origin(cx, &widget)
-                    };
-                    let base = origin.rsplit('/').next().unwrap_or(&origin).to_string();
-                    // The path line below is the widget's ADDRESS in the
-                    // running tree; this line is the FILE an edit is written
-                    // to, which changes with the scope -- "this" edits where
-                    // the instance is declared, "all Labels" edits the Label
-                    // type where it is defined. Two different questions, and
-                    // a line that only named the file read as a contradiction
-                    // of the path under it.
-                    self.target_line = if base.is_empty() { String::new() } else { format!("target {base}") };
-                    self.target_tip = if base.is_empty() {
-                        String::new()
-                    } else if all && confined && !root.is_empty() {
-                        format!("edits are written to {base}: the isolated branch, so every {} in it", sel.ty)
-                    } else if all {
-                        format!("edits are written to {base}: the {} type, so every {}", sel.ty, sel.ty)
-                    } else {
-                        format!("edits are written to {base}: this instance only")
-                    };
-                }
-            }
-            None => {
-                let title = sidebar.child(live_id!(ident_footer)).child(live_id!(title_label));
-                title.set_visible(cx, true);
-                title.set_text(cx, "tweak");
-                self.target_line.clear();
-                self.target_tip.clear();
-                sidebar
-                    .child(live_id!(ident_footer)).child(live_id!(path_row)).child(live_id!(path_label))
-                    .set_text(cx, "click a widget to inspect it");
-            }
-        }
-        self.search_uid = sidebar
-            .child(live_id!(filter_row))
-            .child(live_id!(search))
-            .child(live_id!(input))
-            .widget_uid()
-            .0;
-        {
-            // The two that were never lit: the exploded-view toggle and the
-            // note. Both are modes you can be IN, and a mode you cannot see
-            // yourself in is the same complaint as the scope row's.
-            let sploded = sidebar.child(live_id!(filter_row)).child(live_id!(sploded));
-            self.sploded_uid = sploded.widget_uid().0;
-            let armed = cx.sploded_will_be_active();
-            set_button_fill(cx, sploded, armed);
-        }
-        {
-            let select = sidebar.child(live_id!(filter_row)).child(live_id!(select));
-            self.select_uid = select.widget_uid().0;
-            let picking = !session().lock().unwrap().selection_locked;
-            set_button_fill(cx, select, picking);
-        }
-        self.scope_this_uid = sidebar.child(live_id!(ident_footer)).child(live_id!(scope_row)).child(live_id!(scope_line)).child(live_id!(scope_this)).widget_uid().0;
-        self.scope_all_uid = sidebar.child(live_id!(ident_footer)).child(live_id!(scope_row)).child(live_id!(scope_line)).child(live_id!(scope_all)).widget_uid().0;
-        self.scope_isolated_uid = sidebar.child(live_id!(ident_footer)).child(live_id!(scope_row)).child(live_id!(scope_line)).child(live_id!(scope_isolated)).widget_uid().0;
-        if self.focus_search_pending {
-            let input = sidebar
-                .child(live_id!(filter_row))
-                .child(live_id!(search))
-                .child(live_id!(input));
-            if input.area() != Area::Empty {
-                cx.set_key_focus(input.area());
-                self.focus_search_pending = false;
-            }
-        }
+        self.draw_sidebar_footer(cx, &sidebar, sel);
+        self.draw_sidebar_modes(cx, &sidebar);
         // The panel tabs: Props / Shader / Tree / Theme / Spec, one content
         // visible.
-        {
-            let tab = self.panel_tab;
-            sidebar
-                .child(live_id!(props_wrap))
-                .set_visible(cx, matches!(tab, PanelTab::Props | PanelTab::Theme));
-            sidebar
-                .child(live_id!(shader_col))
-                .set_visible(cx, tab == PanelTab::Shader);
-            sidebar
-                .child(live_id!(tree_wrap))
-                .set_visible(cx, tab == PanelTab::Tree);
-            sidebar
-                .child(live_id!(spec_col))
-                .set_visible(cx, tab == PanelTab::Spec);
-            sidebar
-                .child(live_id!(theme_head))
-                .set_visible(cx, tab == PanelTab::Theme);
-            sidebar
-                .child(live_id!(build_wrap))
-                .set_visible(cx, tab == PanelTab::Build);
-            if tab == PanelTab::Build {
-                self.draw_build_head(cx, &sidebar);
-            }
-            sidebar
-                .child(live_id!(motion_wrap))
-                .set_visible(cx, tab == PanelTab::Motion);
-            // The inspector opens itself when drawn; the tab closes it on
-            // the way out (only then: another inspector an app shows keeps
-            // its own).
-            if tab == PanelTab::Motion {
-                self.motion_shown = true;
-            } else if std::mem::take(&mut self.motion_shown) {
-                crate::tween_inspect::set_tween_inspect(cx, false);
-            }
-            if tab == PanelTab::Tree {
-                // The toggle shows its state by fill, like the scope buttons,
-                // and says what it is isolating — a tree cut down to one
-                // subtree must announce that it is cut down.
-                let head = sidebar.child(live_id!(tree_wrap)).child(live_id!(tree_head));
-                set_button_fill(cx, head.child(live_id!(isolate)), self.tree_isolate);
-                set_button_fill(cx, head.child(live_id!(center)), self.view_center);
-                // Center and Zoom follow Isolate: live while a branch is
-                // isolated, dimmed and inert otherwise.
-                let live = self.view_focus_rule().controls_enabled;
-                set_button_live(cx, &head.child(live_id!(center)), live);
-                let zoom_field = head.child(live_id!(zoom));
-                zoom_field.as_fab_value_input().set_enabled(cx, live);
-                if zoom_field.area() == Area::Empty || !cx.has_key_focus(zoom_field.area()) {
-                    // A FabValueInput holds a number, not a string: set_text
-                    // leaves its own value at zero and the field reads 0.00.
-                    zoom_field
-                        .as_fab_value_input()
-                        .set_value(cx, self.view_zoom.max(1.0) as f64);
-                }
-                let hint = match (self.tree_isolate, sel.as_ref()) {
-                    (true, Some(sel)) => format!("{} and what is inside it", sel.ty),
-                    (true, None) => "select something to isolate".to_string(),
-                    (false, _) => String::new(),
-                };
-                head.child(live_id!(isolate_hint)).set_text(cx, &hint);
-            }
-            if tab == PanelTab::Theme {
-                // The picker, the save box and the delete button. Their uids
-                // are cached here because a click arrives as a uid and
-                // nothing else.
-                let head = sidebar.child(live_id!(theme_head));
-                let pick_row = head.child(live_id!(theme_pick_row));
-                let pick = pick_row.child(live_id!(theme_pick));
-                self.theme_pick_uid = pick.widget_uid().0;
-                let entries = self.theme_entry_list();
-                // Only when they actually changed: `set_labels` redraws, and
-                // this runs on every frame the tab is up.
-                if self.theme_entries != entries {
-                    self.theme_entries = entries.clone();
-                    pick.as_drop_down()
-                        .set_labels(cx, entries.iter().map(|e| e.label()).collect());
-                }
-                pick.as_drop_down()
-                    .set_selected_item(cx, self.theme_choice_index(&entries));
-                let row = head.child(live_id!(theme_save_row));
-                let name = row.child(live_id!(theme_name));
-                self.theme_name_uid = name.widget_uid().0;
-                if let Some(seed) = self.theme_name_seed.take() {
-                    name.set_text(cx, &seed);
-                    self.theme_name = seed;
-                }
-                self.theme_save_uid = row.child(live_id!(theme_save)).widget_uid().0;
-                // A built-in has no delete affordance AT ALL, and the route
-                // to one is closed with it: a uid of 0 is no widget. Read off
-                // the row the picker is actually SHOWING rather than off the
-                // remembered name, so the button and the picker can never
-                // disagree about what would be deleted.
-                let deletable = matches!(
-                    entries.get(self.theme_choice_index(&entries)),
-                    Some(ThemeChoice::Saved(_))
-                );
-                let del = row.child(live_id!(theme_delete));
-                del.set_visible(cx, deletable);
-                self.theme_delete_uid = if deletable { del.widget_uid().0 } else { 0 };
-                // The mix, under everything above it: a blend is made OUT of
-                // the themes the picker lists, and "save as" then snapshots
-                // whatever is in force, mix included. Drawn BEFORE the note
-                // line is pushed at the widget, because a mix that refuses
-                // itself answers in that same line and a refusal shown a
-                // frame late is a refusal shown against the next press.
-                self.draw_equalizer(cx, &head);
-                // ...and the builder under the mix, for the same reason in
-                // the same order: a theme grown from a colour is the
-                // picker's third answer, and a refusal it reports goes in
-                // the same note line below.
-                self.draw_theme_builder(cx, &head);
-                let msg = head.child(live_id!(theme_msg));
-                msg.set_visible(cx, !self.theme_msg.is_empty());
-                msg.set_text(cx, &self.theme_msg);
-            }
-            {
-                // The filter works on the row list, which the Shader and
-                // Spec tabs do not have. A box that looks live and does
-                // nothing is worse than none, so on those tabs it says so
-                // and goes quiet.
-                let filters_here = !matches!(tab, PanelTab::Shader | PanelTab::Spec | PanelTab::Motion);
-                let input = sidebar
-                    .child(live_id!(filter_row))
-                    .child(live_id!(search))
-                    .child(live_id!(input));
-                if let Some(mut input) = input.borrow_mut::<crate::TextInput>() {
-                    let hint = if !filters_here {
-                        "no filter on this tab"
-                    } else if self.search_mode && tab != PanelTab::Tree {
-                        "Search"
-                    } else {
-                        "Filter"
-                    };
-                    if input.empty_text() != hint {
-                        input.set_empty_text(cx, hint.to_string());
-                    }
-                }
-                let text: Vec4f = if filters_here {
-                    vec4(0.90, 0.90, 0.92, 1.0)
-                } else {
-                    vec4(0.42, 0.42, 0.46, 1.0)
-                };
-                let bg: Vec4f = if filters_here {
-                    vec4(0.106, 0.106, 0.106, 1.0)
-                } else {
-                    vec4(0.16, 0.16, 0.17, 1.0)
-                };
-                if let Some(mut input) = input.borrow_mut::<crate::TextInput>() {
-                    input.draw_text.color = text;
-                    input.draw_bg.color = bg;
-                }
-                // The search toggle lights while on; the count and the
-                // arrows show only then, and only where rows are searched
-                // (the Tree tab keeps its filter).
-                let searches_here = filters_here && tab != PanelTab::Tree;
-                let row = sidebar.child(live_id!(filter_row));
-                let find = row.child(live_id!(find));
-                self.find_uid = find.widget_uid().0;
-                set_button_fill(cx, find.clone(), self.search_mode && searches_here);
-                let nav = row.child(live_id!(nav));
-                nav.set_visible(cx, self.search_mode && searches_here);
-                self.prev_uid = nav.child(live_id!(prev)).widget_uid().0;
-                self.next_uid = nav.child(live_id!(next)).widget_uid().0;
-                if self.search_mode && searches_here {
-                    let hits = self.search_hits(&self.build_visible());
-                    let count = if self.filter.is_empty() {
-                        String::new()
-                    } else if hits.is_empty() {
-                        "0".to_string()
-                    } else {
-                        format!("{}/{}", self.search_hit % hits.len() + 1, hits.len())
-                    };
-                    nav.child(live_id!(hits)).set_text(cx, &count);
-                }
-            }
-            let tab_row = sidebar.child(live_id!(tab_row));
-            let tabs = [
-                (live_id!(tab_props), live_id!(tab_props_i), PanelTab::Props, "Props"),
-                (live_id!(tab_shader), live_id!(tab_shader_i), PanelTab::Shader, "Shader"),
-                (live_id!(tab_tree), live_id!(tab_tree_i), PanelTab::Tree, "Tree"),
-                (live_id!(tab_theme), live_id!(tab_theme_i), PanelTab::Theme, "Theme"),
-                (live_id!(tab_spec), live_id!(tab_spec_i), PanelTab::Spec, "Spec"),
-                (live_id!(tab_build), live_id!(tab_build_i), PanelTab::Build, "Build"),
-                (live_id!(tab_motion), live_id!(tab_motion_i), PanelTab::Motion, "Motion"),
-            ];
-            // The words while the row can hold every one of them, the
-            // icons when the band is too narrow: measured, not guessed.
-            let mut need = 4.0 + 5.0;
-            for (_, _, _, label) in &tabs {
-                let word = self
-                    .draw_label
-                    .prepare_single_line_run(cx, label)
-                    .map(|run| run.width_in_lpxs as f64)
-                    .unwrap_or_else(|| label.chars().count() as f64 * 5.4);
-                // The label is measured at 7.5 pt; the tab word is 8 pt.
-                need += word * (8.0 / 7.5) + 10.0;
-            }
-            let narrow = need > self.band.size.x - SPLITTER_WIDTH;
-            for (i, (id, icon_id, t, _)) in tabs.into_iter().enumerate() {
-                let word = tab_row.child(id);
-                let icon = tab_row.child(icon_id);
-                word.set_visible(cx, !narrow);
-                icon.set_visible(cx, narrow);
-                let btn = if narrow { icon } else { word };
-                set_tab_fill(cx, btn.clone(), t == tab);
-                self.tab_uids[i] = btn.widget_uid().0;
-            }
-            if tab == PanelTab::Spec {
-                self.draw_spec(cx, sel);
-            } else if self.spec_dirty {
-                // Left the tab with something unsaved: flush it now rather
-                // than wait for a focus change that may never come.
-                self.spec_flush();
-            }
-            // The prompt strip lives OUTSIDE the tabs: it is pinned between
-            // the tab bodies and the footer, so whichever tab is up, the box
-            // is in the same place and the body scrolls above it.
-            {
-                let row = sidebar.child(live_id!(prompt_row));
-                let bar = row.child(live_id!(prompt_bar));
-                self.prompt_queue_uid = bar.child(live_id!(queue)).widget_uid().0;
-                self.prompt_send_uid = bar.child(live_id!(send)).widget_uid().0;
-                // On the Shader tab the box is a shader ask and the status
-                // line is that channel's -- "waiting", "live", or the error.
-                let shader_tab = tab == PanelTab::Shader;
-                let status = {
-                    let s = session().lock().unwrap();
-                    if shader_tab && !s.vibe_status.is_empty() {
-                        s.vibe_status.clone()
-                    } else {
-                        s.prompt_status.clone()
-                    }
-                };
-                bar.child(live_id!(prompt_status)).set_text(cx, &status);
-                bar.child(live_id!(target_wrap))
-                    .child(live_id!(target_label))
-                    .set_text(cx, &self.target_line);
-                let field = row.child(live_id!(prompt_field));
-                self.prompt_field_uid = field.widget_uid().0;
-                if let Some(mut input) = field.borrow_mut::<crate::TextInput>() {
-                    let hint = if shader_tab {
-                        let layer = self.vibe_layer.clone().unwrap_or_else(|| "draw_bg".to_string());
-                        format!("what should {layer}'s code do differently\u{2026} Ctrl+Enter sends \u{00b7} colours and sizes stay in Props")
-                    } else {
-                        "what should change\u{2026} Ctrl+Enter sends \u{00b7} Alt+Enter queues".to_string()
-                    };
-                    if input.empty_text() != hint {
-                        input.set_empty_text(cx, hint);
-                    }
-                }
-                if self.prompt_clear_field {
-                    // A send emptied the box. Clear it here rather than in
-                    // the send, so the field is written exactly once a frame
-                    // and never while the caret is mid-keystroke.
-                    self.prompt_clear_field = false;
-                    field.set_text(cx, "");
-                } else if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                    // The anti-clobber guard: without it, typing is
-                    // overwritten from the session every frame.
-                    let live = session().lock().unwrap().prompt.clone();
-                    if field.text() != live {
-                        field.set_text(cx, &live);
-                    }
-                }
-            }
-            // Shader tab content: the layer's live preview + doc + prompt.
-            if tab == PanelTab::Shader {
-                // Default to the selection's first draw layer (not every
-                // widget has a draw_bg).
-                let layer = self
-                    .vibe_layer
-                    .clone()
-                    .or_else(|| self.materials.first().cloned())
-                    .unwrap_or_else(|| "draw_bg".to_string());
-                let col = sidebar.child(live_id!(shader_col));
-                // The layer the Shader tab shows is the one a prompt or an
-                // editor apply targets.
-                self.vibe_layer = Some(layer.clone());
-                col.child(live_id!(shader_title)).set_text(cx, &layer);
-                let doc = self.row_docs.get(&layer).cloned().unwrap_or_default();
-                // One line: the label ellipsises at its own width (max_lines
-                // 1); the whole doc rides on hover as a tooltip.
-                let mut doc_line = doc.lines().next().unwrap_or("").trim().to_string();
-                // A layer with no live draw call (a View with show_bg off,
-                // reached by the click-to-climb) has nothing to mirror: say
-                // so where the well would otherwise sit empty and silent.
-                {
-                    let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
-                    let primary = self.materials.first().is_some_and(|m| *m == layer);
-                    if !widget.is_empty() && layer_shader_id(cx, &widget, &layer, primary).is_none() {
-                        doc_line = format!("{layer} is not drawn: no live draw call to mirror (show_bg off?)");
-                    }
-                }
-                col.child(live_id!(shader_doc)).set_text(cx, &doc_line);
-                // Flowing text: the source comment's hard breaks are not
-                // paragraph breaks.
-                let doc_full = doc.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-                self.shader_doc_full = if doc_full.chars().count() > 40 || doc.trim().lines().count() > 1 {
-                    doc_full
-                } else {
-                    String::new()
-                };
-                self.shader_src_uid = col
-                    .child(live_id!(src_scroll))
-                    .child(live_id!(shader_src))
-                    .widget_uid()
-                    .0;
-                // The source editor unfolds on demand only; folded, the tab
-                // is the swatch + doc + prompt.
-                let fold = col.child(live_id!(src_fold));
-                self.shader_fold_uid = fold.widget_uid().0;
-                fold.set_text(
-                    cx,
-                    if self.shader_src_open { "- source" } else { "+ source" },
-                );
-                col.child(live_id!(src_scroll)).set_visible(cx, self.shader_src_open);
-                // The shader as written: pixel (and vertex when the layer
-                // sets its own) with their docs — what the prompt rewrites.
-                {
-                    let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
-                    let fns = if widget.is_empty() {
-                        Vec::new()
-                    } else {
-                        layer_fn_sources(cx, &widget, &layer)
-                    };
-                    let mut text = String::new();
-                    let edits = cx.get_global_ref::<ShaderEdits>();
-                    for (name, loc, src) in &fns {
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
-                        }
-                        // A fn applied live from this view shows as applied,
-                        // not as the file has it.
-                        let key = (self.rows_uid, layer.clone(), name.clone());
-                        let body = edits.and_then(|edits| edits.functions.get(&key)).cloned().unwrap_or_else(|| reindent_two(src));
-                        text.push_str(&format!("// {name} \u{2014} {loc}\n{body}"));
-                    }
-                    if text.is_empty() {
-                        text = "(no script-defined pixel/vertex fn on this layer \u{2014} the type's own shader)".to_string();
-                    }
-                    self.vibe_fn_sources = fns;
-                    let editor = col.child(live_id!(src_scroll)).child(live_id!(shader_src));
-                    // While a person types here, the view is the source of
-                    // truth: same widget+layer, no outside apply since, and
-                    // the editor focused or holding exactly what it last
-                    // applied (a failed edit stays on screen to be fixed).
-                    let key = (self.rows_uid, layer.clone());
-                    let external = cx.get_global_ref::<ShaderEdits>().map_or(0, |edits| edits.generation);
-                    let typing = self.live_key == key
-                        && self.fn_external_seen == external
-                        && (cx.has_key_focus(editor.area()) || editor.text() == self.live_last_applied);
-                    if editor.text() != text && !typing {
-                        editor.set_text(cx, &text);
-                        self.live_last_applied = text.clone();
-                        self.live_last_good = text.clone();
-                    }
-                    self.live_key = key;
-                    self.fn_external_seen = external;
-                }
-                let sw_ref = col.child(live_id!(big));
-                let sw_opt = sw_ref.borrow_mut::<TweakMaterialSwatch>();
-                if let Some(mut sw) = sw_opt {
-                    sw.clip = self.swatch_clip;
-                    if sw.applied_gen != self.rows_gen || sw.layer != layer || sw.mirror_uid != self.rows_uid {
-                        let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
-                        if !widget.is_empty() {
-                            sw.mirror_uid = widget.widget_uid().0;
-                            sw.mirror_primary = self.materials.first().is_some_and(|m| *m == layer);
-                            sw.mirror_layer = layer.clone();
-                            sw.applied_gen = self.rows_gen;
-                            sw.layer = layer;
-                        }
-                    }
-                }
-                // The animator's states, each a small posed well.
-                self.refresh_state_swatches(cx, &col);
-                // Under the wells: this layer's SHADER CONSTANTS, then its
-                // INPUTS (uniforms/instances; annotated first), then source.
-                {
-                    let layer = self.vibe_layer.clone().unwrap_or_else(|| "draw_bg".to_string());
-                    let mut ents = Vec::new();
-                    let consts: Vec<usize> = self
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| r.const_ref.as_ref().is_some_and(|c| c.layer == layer))
-                        .map(|(i, _)| i)
-                        .collect();
-                    if !consts.is_empty() {
-                        ents.push(VisKind::TweakHeader(consts.len(), true));
-                        for i in consts {
-                            ents.push(VisKind::Tweakable(i));
-                        }
-                    }
-                    let prefix = format!("{layer}.");
-                    let mut inputs: Vec<usize> = self
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| {
-                            r.const_ref.is_none()
-                                && r.kind != RowKind::Info
-                                && r.section != SectionKind::Cascade
-                                && r.prop.starts_with(&prefix)
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    inputs.sort_by_key(|i| if self.row_docs.contains_key(&self.rows[*i].prop) { 0 } else { 1 });
-                    if !inputs.is_empty() {
-                        ents.push(VisKind::InputsHeader(inputs.len()));
-                        for i in inputs {
-                            ents.push(VisKind::Prop(i));
-                        }
-                    }
-                    col.child(live_id!(shader_rows_wrap)).set_visible(cx, !ents.is_empty());
-                    self.shader_entries = ents;
-                }
-            }
-            // Tree tab data: refresh on generation change.
-            if tab == PanelTab::Tree && self.tree_rows_gen != self.rows_gen.wrapping_add(1)
-            {
-                self.tree_rows = rows_without_inspectors(
-                    cx.widget_tree().flat_tree(cx),
-                    self.uid.0,
-                    self.sidebar_uid(),
-                );
-                self.tree_rows_gen = self.rows_gen.wrapping_add(1);
-                // Parent links from the depth-first order: the nearest
-                // earlier row one level up.
-                let mut stack: Vec<usize> = Vec::new();
-                self.tree_parents = self
-                    .tree_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| {
-                        while let Some(&top) = stack.last() {
-                            if self.tree_rows[top].depth >= row.depth {
-                                stack.pop();
-                            } else {
-                                break;
-                            }
-                        }
-                        let parent = stack.last().copied();
-                        stack.push(i);
-                        parent
-                    })
-                    .collect();
-                self.tree_children = vec![Vec::new(); self.tree_rows.len()];
-                for (i, parent) in self.tree_parents.iter().enumerate() {
-                    if let Some(parent) = parent {
-                        self.tree_children[*parent].push(i);
-                    }
-                }
-                self.tree_open_defaults_pending = true;
-            }
-        }
+        self.draw_sidebar_tabs(cx, &sidebar, sel);
 
         self.composite_fields.clear();
         self.composite_clicks.clear();
         self.popups_start_over();
         let entries_all = self.build_visible();
-        let shader_entries = self.shader_entries.clone();
+        let shader_entries = std::mem::take(&mut self.shader_entries);
         let mut visible_rects: Vec<VisRow> = Vec::with_capacity(entries_all.len());
 
         let walk = Walk::abs_rect(Rect {
@@ -14377,158 +13847,866 @@ impl Tweaker {
             }
             // The tree tab's list fills from the flattened hierarchy.
             if step_widget.widget_uid().0 == self.tree_list_uid {
-                let sel_uid = self.rows_uid;
-                // Filter: matching nodes plus their ancestor chain stay
-                // visible; their folders force open while filtering.
-                let filtering = !self.filter.is_empty();
-                let keep: Option<Vec<bool>> = if filtering {
-                    let mut keep = vec![false; self.tree_rows.len()];
-                    for (i, row) in self.tree_rows.iter().enumerate() {
-                        if row.name.to_lowercase().contains(&self.filter)
-                            || row.ty.to_lowercase().contains(&self.filter)
-                        {
-                            let mut cursor = Some(i);
-                            while let Some(index) = cursor {
-                                if keep[index] {
-                                    break;
-                                }
-                                keep[index] = true;
-                                cursor = self.tree_parents.get(index).copied().flatten();
-                            }
-                        }
-                    }
-                    Some(keep)
+                self.draw_tree_list(cx, &step_widget, band);
+                continue;
+            }
+            self.draw_property_list(cx, &step_widget, &shader_entries, &entries_all, &mut visible_rects);
+        }
+        self.shader_entries = shader_entries;
+        self.draw_tree_drop_indicator(cx, &sidebar);
+        self.visible = visible_rects;
+    }
+
+    /// The footer for a selection: its reference, and what an edit reaches.
+    #[inline(never)]
+    fn draw_selection_footer(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, sel: &TweakPick) {
+        // The title line used to say "Label - 29 props": a row of
+        // the footer spent on a count nobody acts on. It now shows
+        // only while the exploded view is up, and then only the depth
+        // readout -- which plane the selection sits on ("is it
+        // stacked deep, or is the z-step just insane?").
+        let depth = if cx.sploded_active() {
+            cx.sploded_depth_of(sel.uid)
+                .map(|level| format!("L{level}/{}", cx.sploded_max_level()))
+        } else {
+            None
+        };
+        let title = sidebar.child(id!(ident_footer)).child(id!(title_label));
+        title.set_visible(cx, depth.is_some());
+        if let Some(depth) = depth {
+            title.set_text(cx, &depth);
+        }
+        let now = cx.seconds_since_app_start();
+        let shown_path = if now < self.footer_copied_until {
+            // The click's receipt, in place of the path it copied.
+            self.next_frame = cx.new_next_frame();
+            "path copied to the clipboard".to_string()
+        } else {
+            // The footer shows the REFERENCE itself, not a prettier
+            // rendering of it: this line is what the click copies,
+            // and two spellings of one thing is how a person ends up
+            // pasting something the tools do not accept. Only the
+            // head is clipped, so the tail — the part that says which
+            // widget — always survives.
+            let reference = self.sel_ref(cx, sel.uid);
+            tail_ellipsis(&reference, 48)
+        };
+        sidebar
+            .child(id!(ident_footer))
+            .child(id!(path_row))
+            .child(id!(path_label))
+            .set_text(cx, &shown_path);
+        {
+            let all = session().lock().unwrap().scope_all;
+            let row = sidebar.child(id!(ident_footer)).child(id!(scope_row));
+            row.child(id!(scope_line)).child(id!(scope_this)).set_text(cx, "this");
+            row.child(id!(scope_line)).child(id!(scope_all)).set_text(cx, &format!("all {}s", sel.ty));
+            set_button_fill(cx, row.child(id!(scope_line)).child(id!(scope_this)), !all);
+            set_button_fill(cx, row.child(id!(scope_line)).child(id!(scope_all)), all);
+            // The modifier: confine an `all` fan-out to the isolated
+            // branch. Lit when it is ON and there is an isolation for
+            // it to be on ABOUT; the label greys when there is not,
+            // so a dark button is never ambiguous between "off" and
+            // "nothing here to act on".
+            let isolating = self.tree_isolate && self.isolate_uid != 0;
+            let on = !session().lock().unwrap().scope_unconfined;
+            let confined = isolating && on;
+            {
+                let btn = row.child(id!(scope_line)).child(id!(scope_isolated));
+                set_button_fill(cx, btn.clone(), confined);
+                let color: Vec4f = if isolating && all {
+                    vec4(0.92, 0.92, 0.94, 1.0)
                 } else {
-                    None
+                    vec4(0.42, 0.42, 0.45, 1.0)
                 };
-                let Some(mut tree) = step_widget.borrow_mut::<FileTree>() else {
-                    continue;
+                if let Some(mut btn) = btn.borrow_mut::<Button>() {
+                    btn.draw_text.color = color;
                 };
-                // With a session open the rows can be carried to another
-                // place in the tree, and the pointer over them says so.
-                tree.drag_cursor = self.design.is_some();
-                // First fill (or selection change): open the levels that
-                // make the tree readable / reveal the selection.
-                if self.tree_open_defaults_pending {
-                    self.tree_open_defaults_pending = false;
-                    for row in &self.tree_rows {
-                        if row.has_children && row.depth < 4 {
-                            tree.set_folder_is_open(cx, LiveId(row.uid), true, Animate::No);
-                        }
-                    }
+            }
+            let widget = cx.widget_tree().widget(WidgetUid(sel.uid));
+            // Same three-way answer the apply itself gives: a
+            // confined "all" does not touch the type's definition,
+            // so the footer must not promise that it does.
+            let root = cx.widget_tree().widget(WidgetUid(self.isolate_uid));
+            let origin = if widget.is_empty() {
+                String::new()
+            } else if all && confined && !root.is_empty() {
+                source_origin(cx, &root)
+            } else if all {
+                type_origin(cx, &widget)
+            } else {
+                source_origin(cx, &widget)
+            };
+            let base = origin.rsplit('/').next().unwrap_or(&origin).to_string();
+            // The path line below is the widget's ADDRESS in the
+            // running tree; this line is the FILE an edit is written
+            // to, which changes with the scope -- "this" edits where
+            // the instance is declared, "all Labels" edits the Label
+            // type where it is defined. Two different questions, and
+            // a line that only named the file read as a contradiction
+            // of the path under it.
+            self.target_line = if base.is_empty() { String::new() } else { format!("target {base}") };
+            self.target_tip = if base.is_empty() {
+                String::new()
+            } else if all && confined && !root.is_empty() {
+                format!("edits are written to {base}: the isolated branch, so every {} in it", sel.ty)
+            } else if all {
+                format!("edits are written to {base}: the {} type, so every {}", sel.ty, sel.ty)
+            } else {
+                format!("edits are written to {base}: this instance only")
+            };
+        }
+    }
+
+    /// The footer under the tab bodies: the theme's, the selection's, or a hint.
+    #[inline(never)]
+    fn draw_sidebar_footer(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, sel: Option<&TweakPick>) {
+        if self.panel_tab == PanelTab::Theme {
+            let colours = self.rows.iter().filter(|r| r.kind == RowKind::Color).count();
+            let footer = sidebar.child(id!(ident_footer));
+            footer.child(id!(title_label)).set_visible(cx, true);
+            footer
+                .child(id!(title_label))
+                .set_text(cx, &format!("Theme  \u{2022}  {colours} colours  \u{2022}  {} values", self.rows.len() - colours));
+            let site = self.theme_site.split(':').next().unwrap_or("").to_string();
+            footer.child(id!(path_row)).child(id!(path_label)).set_text(cx, &site);
+            self.target_line = format!("target {site}");
+            self.target_tip = format!("edits are written to {site}");
+            footer.child(id!(scope_row)).set_visible(cx, false);
+        } else {
+            sidebar.child(id!(ident_footer)).child(id!(scope_row)).set_visible(cx, sel.is_some());
+        }
+        match sel {
+            _ if self.panel_tab == PanelTab::Theme => {}
+            Some(sel) => {
+                self.draw_selection_footer(cx, sidebar, sel);
+            }
+            None => {
+                let title = sidebar.child(id!(ident_footer)).child(id!(title_label));
+                title.set_visible(cx, true);
+                title.set_text(cx, "tweak");
+                self.target_line.clear();
+                self.target_tip.clear();
+                sidebar
+                    .child(id!(ident_footer)).child(id!(path_row)).child(id!(path_label))
+                    .set_text(cx, "click a widget to inspect it");
+            }
+        }
+    }
+
+    /// The filter row's mode buttons and the widgets clicks are matched against.
+    #[inline(never)]
+    fn draw_sidebar_modes(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef) {
+        self.search_uid = sidebar
+            .child(id!(filter_row))
+            .child(id!(search))
+            .child(id!(input))
+            .widget_uid()
+            .0;
+        {
+            // The two that were never lit: the exploded-view toggle and the
+            // note. Both are modes you can be IN, and a mode you cannot see
+            // yourself in is the same complaint as the scope row's.
+            let sploded = sidebar.child(id!(filter_row)).child(id!(sploded));
+            self.sploded_uid = sploded.widget_uid().0;
+            let armed = cx.sploded_will_be_active();
+            set_button_fill(cx, sploded, armed);
+        }
+        {
+            let select = sidebar.child(id!(filter_row)).child(id!(select));
+            self.select_uid = select.widget_uid().0;
+            let picking = !session().lock().unwrap().selection_locked;
+            set_button_fill(cx, select, picking);
+        }
+        self.scope_this_uid = sidebar.child(id!(ident_footer)).child(id!(scope_row)).child(id!(scope_line)).child(id!(scope_this)).widget_uid().0;
+        self.scope_all_uid = sidebar.child(id!(ident_footer)).child(id!(scope_row)).child(id!(scope_line)).child(id!(scope_all)).widget_uid().0;
+        self.scope_isolated_uid = sidebar.child(id!(ident_footer)).child(id!(scope_row)).child(id!(scope_line)).child(id!(scope_isolated)).widget_uid().0;
+        if self.focus_search_pending {
+            let input = sidebar
+                .child(id!(filter_row))
+                .child(id!(search))
+                .child(id!(input));
+            if input.area() != Area::Empty {
+                cx.set_key_focus(input.area());
+                self.focus_search_pending = false;
+            }
+        }
+    }
+
+    /// The Tree tab's isolate, center and zoom controls.
+    #[inline(never)]
+    fn draw_tree_head(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, sel: Option<&TweakPick>) {
+        // The toggle shows its state by fill, like the scope buttons,
+        // and says what it is isolating — a tree cut down to one
+        // subtree must announce that it is cut down.
+        let head = sidebar.child(id!(tree_wrap)).child(id!(tree_head));
+        set_button_fill(cx, head.child(id!(isolate)), self.tree_isolate);
+        set_button_fill(cx, head.child(id!(center)), self.view_center);
+        // Center and Zoom follow Isolate: live while a branch is
+        // isolated, dimmed and inert otherwise.
+        let live = self.view_focus_rule().controls_enabled;
+        set_button_live(cx, &head.child(id!(center)), live);
+        let zoom_field = head.child(id!(zoom));
+        zoom_field.as_fab_value_input().set_enabled(cx, live);
+        if zoom_field.area() == Area::Empty || !cx.has_key_focus(zoom_field.area()) {
+            // A FabValueInput holds a number, not a string: set_text
+            // leaves its own value at zero and the field reads 0.00.
+            zoom_field
+                .as_fab_value_input()
+                .set_value(cx, self.view_zoom.max(1.0) as f64);
+        }
+        let hint = match (self.tree_isolate, sel.as_ref()) {
+            (true, Some(sel)) => format!("{} and what is inside it", sel.ty),
+            (true, None) => "select something to isolate".to_string(),
+            (false, _) => String::new(),
+        };
+        head.child(id!(isolate_hint)).set_text(cx, &hint);
+    }
+
+    /// The Theme tab's picker, save row, mixer and builder.
+    #[inline(never)]
+    fn draw_theme_head(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef) {
+        // The picker, the save box and the delete button. Their uids
+        // are cached here because a click arrives as a uid and
+        // nothing else.
+        let head = sidebar.child(id!(theme_head));
+        let pick_row = head.child(id!(theme_pick_row));
+        let pick = pick_row.child(id!(theme_pick));
+        self.theme_pick_uid = pick.widget_uid().0;
+        let entries = self.theme_entry_list();
+        // Only when they actually changed: `set_labels` redraws, and
+        // this runs on every frame the tab is up.
+        if self.theme_entries != entries {
+            self.theme_entries = entries.clone();
+            pick.as_drop_down()
+                .set_labels(cx, entries.iter().map(|e| e.label()).collect());
+        }
+        pick.as_drop_down()
+            .set_selected_item(cx, self.theme_choice_index(&entries));
+        let row = head.child(id!(theme_save_row));
+        let name = row.child(id!(theme_name));
+        self.theme_name_uid = name.widget_uid().0;
+        if let Some(seed) = self.theme_name_seed.take() {
+            name.set_text(cx, &seed);
+            self.theme_name = seed;
+        }
+        self.theme_save_uid = row.child(id!(theme_save)).widget_uid().0;
+        // A built-in has no delete affordance AT ALL, and the route
+        // to one is closed with it: a uid of 0 is no widget. Read off
+        // the row the picker is actually SHOWING rather than off the
+        // remembered name, so the button and the picker can never
+        // disagree about what would be deleted.
+        let deletable = matches!(
+            entries.get(self.theme_choice_index(&entries)),
+            Some(ThemeChoice::Saved(_))
+        );
+        let del = row.child(id!(theme_delete));
+        del.set_visible(cx, deletable);
+        self.theme_delete_uid = if deletable { del.widget_uid().0 } else { 0 };
+        // The mix, under everything above it: a blend is made OUT of
+        // the themes the picker lists, and "save as" then snapshots
+        // whatever is in force, mix included. Drawn BEFORE the note
+        // line is pushed at the widget, because a mix that refuses
+        // itself answers in that same line and a refusal shown a
+        // frame late is a refusal shown against the next press.
+        self.draw_equalizer(cx, &head);
+        // ...and the builder under the mix, for the same reason in
+        // the same order: a theme grown from a colour is the
+        // picker's third answer, and a refusal it reports goes in
+        // the same note line below.
+        self.draw_theme_builder(cx, &head);
+        let msg = head.child(id!(theme_msg));
+        msg.set_visible(cx, !self.theme_msg.is_empty());
+        msg.set_text(cx, &self.theme_msg);
+    }
+
+    /// The filter box: what it says on this tab, and the search walk's count.
+    #[inline(never)]
+    fn draw_filter_box(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, tab: PanelTab) {
+        // The filter works on the row list, which the Shader and
+        // Spec tabs do not have. A box that looks live and does
+        // nothing is worse than none, so on those tabs it says so
+        // and goes quiet.
+        let filters_here = !matches!(tab, PanelTab::Shader | PanelTab::Spec | PanelTab::Motion);
+        let input = sidebar
+            .child(id!(filter_row))
+            .child(id!(search))
+            .child(id!(input));
+        if let Some(mut input) = input.borrow_mut::<crate::TextInput>() {
+            let hint = if !filters_here {
+                "no filter on this tab"
+            } else if self.search_mode && tab != PanelTab::Tree {
+                "Search"
+            } else {
+                "Filter"
+            };
+            if input.empty_text() != hint {
+                input.set_empty_text(cx, hint.to_string());
+            }
+        }
+        let text: Vec4f = if filters_here {
+            vec4(0.90, 0.90, 0.92, 1.0)
+        } else {
+            vec4(0.42, 0.42, 0.46, 1.0)
+        };
+        let bg: Vec4f = if filters_here {
+            vec4(0.106, 0.106, 0.106, 1.0)
+        } else {
+            vec4(0.16, 0.16, 0.17, 1.0)
+        };
+        if let Some(mut input) = input.borrow_mut::<crate::TextInput>() {
+            input.draw_text.color = text;
+            input.draw_bg.color = bg;
+        }
+        // The search toggle lights while on; the count and the
+        // arrows show only then, and only where rows are searched
+        // (the Tree tab keeps its filter).
+        let searches_here = filters_here && tab != PanelTab::Tree;
+        let row = sidebar.child(id!(filter_row));
+        let find = row.child(id!(find));
+        self.find_uid = find.widget_uid().0;
+        set_button_fill(cx, find.clone(), self.search_mode && searches_here);
+        let nav = row.child(id!(nav));
+        nav.set_visible(cx, self.search_mode && searches_here);
+        self.prev_uid = nav.child(id!(prev)).widget_uid().0;
+        self.next_uid = nav.child(id!(next)).widget_uid().0;
+        if self.search_mode && searches_here {
+            let hits = self.search_hits(&self.build_visible());
+            let count = if self.filter.is_empty() {
+                String::new()
+            } else if hits.is_empty() {
+                "0".to_string()
+            } else {
+                format!("{}/{}", self.search_hit % hits.len() + 1, hits.len())
+            };
+            nav.child(id!(hits)).set_text(cx, &count);
+        }
+    }
+
+    /// The tab buttons, as words or icons.
+    #[inline(never)]
+    fn draw_tab_row(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, tab: PanelTab) {
+        let tab_row = sidebar.child(id!(tab_row));
+        let tabs = [
+            (id!(tab_props), id!(tab_props_i), PanelTab::Props, "Props"),
+            (id!(tab_shader), id!(tab_shader_i), PanelTab::Shader, "Shader"),
+            (id!(tab_tree), id!(tab_tree_i), PanelTab::Tree, "Tree"),
+            (id!(tab_theme), id!(tab_theme_i), PanelTab::Theme, "Theme"),
+            (id!(tab_spec), id!(tab_spec_i), PanelTab::Spec, "Spec"),
+            (id!(tab_build), id!(tab_build_i), PanelTab::Build, "Build"),
+            (id!(tab_motion), id!(tab_motion_i), PanelTab::Motion, "Motion"),
+        ];
+        // The words while the row can hold every one of them, the
+        // icons when the band is too narrow: measured, not guessed.
+        let mut need = 4.0 + 5.0;
+        for (_, _, _, label) in &tabs {
+            let word = self
+                .draw_label
+                .prepare_single_line_run(cx, label)
+                .map(|run| run.width_in_lpxs as f64)
+                .unwrap_or_else(|| label.chars().count() as f64 * 5.4);
+            // The label is measured at 7.5 pt; the tab word is 8 pt.
+            need += word * (8.0 / 7.5) + 10.0;
+        }
+        let narrow = need > self.band.size.x - SPLITTER_WIDTH;
+        for (i, (id, icon_id, t, _)) in tabs.into_iter().enumerate() {
+            let word = tab_row.child(id);
+            let icon = tab_row.child(icon_id);
+            word.set_visible(cx, !narrow);
+            icon.set_visible(cx, narrow);
+            let btn = if narrow { icon } else { word };
+            set_tab_fill(cx, btn.clone(), t == tab);
+            self.tab_uids[i] = btn.widget_uid().0;
+        }
+    }
+
+    /// The prompt strip between the tab bodies and the footer.
+    #[inline(never)]
+    fn draw_prompt_strip(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, tab: PanelTab) {
+        let row = sidebar.child(id!(prompt_row));
+        let bar = row.child(id!(prompt_bar));
+        self.prompt_queue_uid = bar.child(id!(queue)).widget_uid().0;
+        self.prompt_send_uid = bar.child(id!(send)).widget_uid().0;
+        // On the Shader tab the box is a shader ask and the status
+        // line is that channel's -- "waiting", "live", or the error.
+        let shader_tab = tab == PanelTab::Shader;
+        let status = {
+            let s = session().lock().unwrap();
+            if shader_tab && !s.vibe_status.is_empty() {
+                s.vibe_status.clone()
+            } else {
+                s.prompt_status.clone()
+            }
+        };
+        bar.child(id!(prompt_status)).set_text(cx, &status);
+        bar.child(id!(target_wrap))
+            .child(id!(target_label))
+            .set_text(cx, &self.target_line);
+        let field = row.child(id!(prompt_field));
+        self.prompt_field_uid = field.widget_uid().0;
+        if let Some(mut input) = field.borrow_mut::<crate::TextInput>() {
+            let hint = if shader_tab {
+                let layer = self.vibe_layer.clone().unwrap_or_else(|| "draw_bg".to_string());
+                format!("what should {layer}'s code do differently\u{2026} Ctrl+Enter sends \u{00b7} colours and sizes stay in Props")
+            } else {
+                "what should change\u{2026} Ctrl+Enter sends \u{00b7} Alt+Enter queues".to_string()
+            };
+            if input.empty_text() != hint {
+                input.set_empty_text(cx, hint);
+            }
+        }
+        if self.prompt_clear_field {
+            // A send emptied the box. Clear it here rather than in
+            // the send, so the field is written exactly once a frame
+            // and never while the caret is mid-keystroke.
+            self.prompt_clear_field = false;
+            field.set_text(cx, "");
+        } else if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+            // The anti-clobber guard: without it, typing is
+            // overwritten from the session every frame.
+            let live = session().lock().unwrap().prompt.clone();
+            if field.text() != live {
+                field.set_text(cx, &live);
+            }
+        }
+    }
+
+    /// The source editor's text: the layer's own shader fns, as applied.
+    #[inline(never)]
+    fn draw_shader_source(&mut self, cx: &mut Cx2d, col: &WidgetRef, layer: &str) {
+        let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
+        let fns = if widget.is_empty() {
+            Vec::new()
+        } else {
+            layer_fn_sources(cx, &widget, layer)
+        };
+        let mut text = String::new();
+        let edits = cx.get_global_ref::<ShaderEdits>();
+        for (name, loc, src) in &fns {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            // A fn applied live from this view shows as applied,
+            // not as the file has it.
+            let key = (self.rows_uid, layer.to_string(), name.clone());
+            let body = edits.and_then(|edits| edits.functions.get(&key)).cloned().unwrap_or_else(|| reindent_two(src));
+            text.push_str(&format!("// {name} \u{2014} {loc}\n{body}"));
+        }
+        if text.is_empty() {
+            text = "(no script-defined pixel/vertex fn on this layer \u{2014} the type's own shader)".to_string();
+        }
+        self.vibe_fn_sources = fns;
+        let editor = col.child(id!(src_scroll)).child(id!(shader_src));
+        // While a person types here, the view is the source of
+        // truth: same widget+layer, no outside apply since, and
+        // the editor focused or holding exactly what it last
+        // applied (a failed edit stays on screen to be fixed).
+        let key = (self.rows_uid, layer.to_string());
+        let external = cx.get_global_ref::<ShaderEdits>().map_or(0, |edits| edits.generation);
+        let typing = self.live_key == key
+            && self.fn_external_seen == external
+            && (cx.has_key_focus(editor.area()) || editor.text() == self.live_last_applied);
+        if editor.text() != text && !typing {
+            editor.set_text(cx, &text);
+            self.live_last_applied = text.clone();
+            self.live_last_good = text.clone();
+        }
+        self.live_key = key;
+        self.fn_external_seen = external;
+    }
+
+    /// The rows under the shader wells: the layer's constants, then its inputs.
+    #[inline(never)]
+    fn refresh_shader_entries(&mut self, cx: &mut Cx2d, col: &WidgetRef) {
+        let layer = self.vibe_layer.clone().unwrap_or_else(|| "draw_bg".to_string());
+        let mut ents = Vec::new();
+        let consts: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.const_ref.as_ref().is_some_and(|c| c.layer == layer))
+            .map(|(i, _)| i)
+            .collect();
+        if !consts.is_empty() {
+            ents.push(VisKind::TweakHeader(consts.len(), true));
+            for i in consts {
+                ents.push(VisKind::Tweakable(i));
+            }
+        }
+        let prefix = format!("{layer}.");
+        let mut inputs: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.const_ref.is_none()
+                    && r.kind != RowKind::Info
+                    && r.section != SectionKind::Cascade
+                    && r.prop.starts_with(&prefix)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        inputs.sort_by_key(|i| if self.row_docs.contains_key(&self.rows[*i].prop) { 0 } else { 1 });
+        if !inputs.is_empty() {
+            ents.push(VisKind::InputsHeader(inputs.len()));
+            for i in inputs {
+                ents.push(VisKind::Prop(i));
+            }
+        }
+        col.child(id!(shader_rows_wrap)).set_visible(cx, !ents.is_empty());
+        self.shader_entries = ents;
+    }
+
+    /// The Shader tab: the layer's live preview, doc, source and inputs.
+    #[inline(never)]
+    fn draw_shader_tab(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef) {
+        // Default to the selection's first draw layer (not every
+        // widget has a draw_bg).
+        let layer = self
+            .vibe_layer
+            .clone()
+            .or_else(|| self.materials.first().cloned())
+            .unwrap_or_else(|| "draw_bg".to_string());
+        let col = sidebar.child(id!(shader_col));
+        // The layer the Shader tab shows is the one a prompt or an
+        // editor apply targets.
+        self.vibe_layer = Some(layer.clone());
+        col.child(id!(shader_title)).set_text(cx, &layer);
+        let doc = self.row_docs.get(&layer).cloned().unwrap_or_default();
+        // One line: the label ellipsises at its own width (max_lines
+        // 1); the whole doc rides on hover as a tooltip.
+        let mut doc_line = doc.lines().next().unwrap_or("").trim().to_string();
+        // A layer with no live draw call (a View with show_bg off,
+        // reached by the click-to-climb) has nothing to mirror: say
+        // so where the well would otherwise sit empty and silent.
+        {
+            let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
+            let primary = self.materials.first().is_some_and(|m| *m == layer);
+            if !widget.is_empty() && layer_shader_id(cx, &widget, &layer, primary).is_none() {
+                doc_line = format!("{layer} is not drawn: no live draw call to mirror (show_bg off?)");
+            }
+        }
+        col.child(id!(shader_doc)).set_text(cx, &doc_line);
+        // Flowing text: the source comment's hard breaks are not
+        // paragraph breaks.
+        let doc_full = doc.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        self.shader_doc_full = if doc_full.chars().count() > 40 || doc.trim().lines().count() > 1 {
+            doc_full
+        } else {
+            String::new()
+        };
+        self.shader_src_uid = col
+            .child(id!(src_scroll))
+            .child(id!(shader_src))
+            .widget_uid()
+            .0;
+        // The source editor unfolds on demand only; folded, the tab
+        // is the swatch + doc + prompt.
+        let fold = col.child(id!(src_fold));
+        self.shader_fold_uid = fold.widget_uid().0;
+        fold.set_text(
+            cx,
+            if self.shader_src_open { "- source" } else { "+ source" },
+        );
+        col.child(id!(src_scroll)).set_visible(cx, self.shader_src_open);
+        // The shader as written: pixel (and vertex when the layer
+        // sets its own) with their docs — what the prompt rewrites.
+        self.draw_shader_source(cx, &col, &layer);
+        let sw_ref = col.child(id!(big));
+        let sw_opt = sw_ref.borrow_mut::<TweakMaterialSwatch>();
+        if let Some(mut sw) = sw_opt {
+            sw.clip = self.swatch_clip;
+            if sw.applied_gen != self.rows_gen || sw.layer != layer || sw.mirror_uid != self.rows_uid {
+                let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
+                if !widget.is_empty() {
+                    sw.mirror_uid = widget.widget_uid().0;
+                    sw.mirror_primary = self.materials.first().is_some_and(|m| *m == layer);
+                    sw.mirror_layer = layer.clone();
+                    sw.applied_gen = self.rows_gen;
+                    sw.layer = layer;
                 }
-                if self.tree_scrolled_uid != sel_uid && sel_uid != 0 {
-                    // The pin (by any route: body click, 3D pick, remote
-                    // uid apply, undo) IS the tree selection.
-                    tree.select_node(cx, LiveId(sel_uid));
-                    if let Some(index) =
-                        self.tree_rows.iter().position(|row| row.uid == sel_uid)
-                    {
-                        let mut cursor = self.tree_parents.get(index).copied().flatten();
-                        while let Some(parent) = cursor {
-                            tree.set_folder_is_open(
-                                cx,
-                                LiveId(self.tree_rows[parent].uid),
-                                true,
-                                Animate::No,
-                            );
-                            cursor = self.tree_parents.get(parent).copied().flatten();
-                        }
-                        // Scroll into view: the servo below measures and
-                        // corrects on the next draws.
-                        self.tree_scroll_tries = Some(8);
-                    }
-                    self.tree_scrolled_uid = sel_uid;
-                }
-                if self.tree_scroll_tries.is_some() && sel_uid != 0 {
-                    tree.begin_reveal(LiveId(sel_uid));
-                }
-                if filtering {
-                    if let Some(keep) = &keep {
-                        for (i, row) in self.tree_rows.iter().enumerate() {
-                            if keep[i] && row.has_children {
-                                tree.set_folder_is_open(
-                                    cx,
-                                    LiveId(row.uid),
-                                    true,
-                                    Animate::No,
-                                );
-                            }
-                        }
-                    }
-                }
-                // Recursive emission over the flattened rows.
-                fn emit(
-                    tree: &mut FileTree,
-                    cx: &mut Cx2d,
-                    rows: &[crate::widget_tree::FlatTreeRow],
-                    children: &[Vec<usize>],
-                    keep: Option<&Vec<bool>>,
-                    locked: u64,
-                    pinned: &[u64],
-                    index: usize,
-                ) {
-                    if let Some(keep) = keep {
-                        if !keep[index] {
-                            return;
-                        }
-                    }
-                    let row = &rows[index];
-                    // The row isolation is LOCKED to wears a mark, so it stays
-                    // obvious which one the view is held on even after the
-                    // selection has moved to a child inside it.
-                    // A widget carrying a PINNED note wears the same mark
-                    // here as it does on the canvas: the tree is the other
-                    // way of finding what has already been said about what.
-                    let mark = if pinned.contains(&row.uid) {
-                        "\u{1f4cc} "
+            }
+        }
+        // The animator's states, each a small posed well.
+        self.refresh_state_swatches(cx, &col);
+        // Under the wells: this layer's SHADER CONSTANTS, then its
+        // INPUTS (uniforms/instances; annotated first), then source.
+        self.refresh_shader_entries(cx, &col);
+    }
+
+    /// Reads the widget tree afresh into the Tree tab's rows.
+    #[inline(never)]
+    fn refresh_tree_rows(&mut self, cx: &mut Cx2d) {
+        self.tree_rows = rows_without_inspectors(
+            cx.widget_tree().flat_tree(cx),
+            self.uid.0,
+            self.sidebar_uid(),
+        );
+        self.tree_rows_gen = self.rows_gen.wrapping_add(1);
+        // Parent links from the depth-first order: the nearest
+        // earlier row one level up.
+        let mut stack: Vec<usize> = Vec::new();
+        self.tree_parents = self
+            .tree_rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                while let Some(&top) = stack.last() {
+                    if self.tree_rows[top].depth >= row.depth {
+                        stack.pop();
                     } else {
-                        ""
-                    };
-                    let label = if row.uid == locked {
-                        format!("\u{25c9} {mark}{} \u{00b7} {}", row.name, row.ty)
-                    } else {
-                        format!("{mark}{} \u{00b7} {}", row.name, row.ty)
-                    };
-                    if row.has_children {
-                        if tree.begin_folder(cx, LiveId(row.uid), &label).is_ok() {
-                            for &child in &children[index] {
-                                emit(tree, cx, rows, children, keep, locked, pinned, child);
-                            }
-                            tree.end_folder();
-                        }
-                    } else {
-                        tree.file(cx, LiveId(row.uid), &label);
+                        break;
                     }
                 }
-                // The pin marks come from the same place the canvas badges
-                // do, refreshed on the same throttle — but the tree shows
-                // them whether or not a note card happens to be open.
-                self.refresh_badges(cx);
-                let pinned_uids: Vec<u64> =
-                    self.badge_targets.iter().map(|(uid, _, _)| *uid).collect();
-                // Isolate: one root — the selection — instead of the app's.
-                // With nothing selected there is nothing to isolate, so the
-                // whole tree stands.
-                let isolate_root = if self.tree_isolate && self.isolate_uid != 0 {
-                    self.tree_rows
-                        .iter()
-                        .position(|row| row.uid == self.isolate_uid)
-                } else {
-                    None
-                };
-                match isolate_root {
-                    Some(root) => {
-                        // The isolated root has to be open or the subtree it
-                        // was opened for is exactly what stays hidden.
-                        if self.tree_rows[root].has_children {
-                            tree.set_folder_is_open(
-                                cx,
-                                LiveId(self.tree_rows[root].uid),
-                                true,
-                                Animate::No,
-                            );
+                let parent = stack.last().copied();
+                stack.push(i);
+                parent
+            })
+            .collect();
+        self.tree_children = vec![Vec::new(); self.tree_rows.len()];
+        for (i, parent) in self.tree_parents.iter().enumerate() {
+            if let Some(parent) = parent {
+                self.tree_children[*parent].push(i);
+            }
+        }
+        self.tree_open_defaults_pending = true;
+    }
+
+    /// The panel's tabs, one content visible, and the prompt strip under them.
+    #[inline(never)]
+    fn draw_sidebar_tabs(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef, sel: Option<&TweakPick>) {
+        let tab = self.panel_tab;
+        sidebar
+            .child(id!(props_wrap))
+            .set_visible(cx, matches!(tab, PanelTab::Props | PanelTab::Theme));
+        sidebar
+            .child(id!(shader_col))
+            .set_visible(cx, tab == PanelTab::Shader);
+        sidebar
+            .child(id!(tree_wrap))
+            .set_visible(cx, tab == PanelTab::Tree);
+        sidebar
+            .child(id!(spec_col))
+            .set_visible(cx, tab == PanelTab::Spec);
+        sidebar
+            .child(id!(theme_head))
+            .set_visible(cx, tab == PanelTab::Theme);
+        sidebar
+            .child(id!(build_wrap))
+            .set_visible(cx, tab == PanelTab::Build);
+        if tab == PanelTab::Build {
+            self.draw_build_head(cx, sidebar);
+        }
+        sidebar
+            .child(id!(motion_wrap))
+            .set_visible(cx, tab == PanelTab::Motion);
+        // The inspector opens itself when drawn; the tab closes it on
+        // the way out (only then: another inspector an app shows keeps
+        // its own).
+        if tab == PanelTab::Motion {
+            self.motion_shown = true;
+        } else if std::mem::take(&mut self.motion_shown) {
+            crate::tween_inspect::set_tween_inspect(cx, false);
+        }
+        if tab == PanelTab::Tree {
+            self.draw_tree_head(cx, sidebar, sel);
+        }
+        if tab == PanelTab::Theme {
+            self.draw_theme_head(cx, sidebar);
+        }
+        self.draw_filter_box(cx, sidebar, tab);
+        self.draw_tab_row(cx, sidebar, tab);
+        if tab == PanelTab::Spec {
+            self.draw_spec(cx, sel);
+        } else if self.spec_dirty {
+            // Left the tab with something unsaved: flush it now rather
+            // than wait for a focus change that may never come.
+            self.spec_flush();
+        }
+        // The prompt strip lives OUTSIDE the tabs: it is pinned between
+        // the tab bodies and the footer, so whichever tab is up, the box
+        // is in the same place and the body scrolls above it.
+        self.draw_prompt_strip(cx, sidebar, tab);
+        // Shader tab content: the layer's live preview + doc + prompt.
+        if tab == PanelTab::Shader {
+            self.draw_shader_tab(cx, sidebar);
+        }
+        // Tree tab data: refresh on generation change.
+        if tab == PanelTab::Tree && self.tree_rows_gen != self.rows_gen.wrapping_add(1)
+        {
+            self.refresh_tree_rows(cx);
+        }
+    }
+
+    /// Fills the Tree tab's list from the flattened hierarchy.
+    #[inline(never)]
+    fn draw_tree_list(&mut self, cx: &mut Cx2d, step_widget: &WidgetRef, band: Rect) {
+        let sel_uid = self.rows_uid;
+        // Filter: matching nodes plus their ancestor chain stay
+        // visible; their folders force open while filtering.
+        let filtering = !self.filter.is_empty();
+        let keep: Option<Vec<bool>> = if filtering {
+            let mut keep = vec![false; self.tree_rows.len()];
+            for (i, row) in self.tree_rows.iter().enumerate() {
+                if row.name.to_lowercase().contains(&self.filter)
+                    || row.ty.to_lowercase().contains(&self.filter)
+                {
+                    let mut cursor = Some(i);
+                    while let Some(index) = cursor {
+                        if keep[index] {
+                            break;
                         }
+                        keep[index] = true;
+                        cursor = self.tree_parents.get(index).copied().flatten();
+                    }
+                }
+            }
+            Some(keep)
+        } else {
+            None
+        };
+        let Some(mut tree) = step_widget.borrow_mut::<FileTree>() else {
+            return;
+        };
+        // With a session open the rows can be carried to another
+        // place in the tree, and the pointer over them says so.
+        tree.drag_cursor = self.design.is_some();
+        // First fill (or selection change): open the levels that
+        // make the tree readable / reveal the selection.
+        if self.tree_open_defaults_pending {
+            self.tree_open_defaults_pending = false;
+            for row in &self.tree_rows {
+                if row.has_children && row.depth < 4 {
+                    tree.set_folder_is_open(cx, LiveId(row.uid), true, Animate::No);
+                }
+            }
+        }
+        if self.tree_scrolled_uid != sel_uid && sel_uid != 0 {
+            // The pin (by any route: body click, 3D pick, remote
+            // uid apply, undo) IS the tree selection.
+            tree.select_node(cx, LiveId(sel_uid));
+            if let Some(index) =
+                self.tree_rows.iter().position(|row| row.uid == sel_uid)
+            {
+                let mut cursor = self.tree_parents.get(index).copied().flatten();
+                while let Some(parent) = cursor {
+                    tree.set_folder_is_open(
+                        cx,
+                        LiveId(self.tree_rows[parent].uid),
+                        true,
+                        Animate::No,
+                    );
+                    cursor = self.tree_parents.get(parent).copied().flatten();
+                }
+                // Scroll into view: the servo below measures and
+                // corrects on the next draws.
+                self.tree_scroll_tries = Some(8);
+            }
+            self.tree_scrolled_uid = sel_uid;
+        }
+        if self.tree_scroll_tries.is_some() && sel_uid != 0 {
+            tree.begin_reveal(LiveId(sel_uid));
+        }
+        if filtering {
+            if let Some(keep) = &keep {
+                for (i, row) in self.tree_rows.iter().enumerate() {
+                    if keep[i] && row.has_children {
+                        tree.set_folder_is_open(
+                            cx,
+                            LiveId(row.uid),
+                            true,
+                            Animate::No,
+                        );
+                    }
+                }
+            }
+        }
+        // Recursive emission over the flattened rows.
+        fn emit(
+            tree: &mut FileTree,
+            cx: &mut Cx2d,
+            rows: &[crate::widget_tree::FlatTreeRow],
+            children: &[Vec<usize>],
+            keep: Option<&Vec<bool>>,
+            locked: u64,
+            pinned: &[u64],
+            index: usize,
+        ) {
+            if let Some(keep) = keep {
+                if !keep[index] {
+                    return;
+                }
+            }
+            let row = &rows[index];
+            // The row isolation is LOCKED to wears a mark, so it stays
+            // obvious which one the view is held on even after the
+            // selection has moved to a child inside it.
+            // A widget carrying a PINNED note wears the same mark
+            // here as it does on the canvas: the tree is the other
+            // way of finding what has already been said about what.
+            let mark = if pinned.contains(&row.uid) {
+                "\u{1f4cc} "
+            } else {
+                ""
+            };
+            let label = if row.uid == locked {
+                format!("\u{25c9} {mark}{} \u{00b7} {}", row.name, row.ty)
+            } else {
+                format!("{mark}{} \u{00b7} {}", row.name, row.ty)
+            };
+            if row.has_children {
+                if tree.begin_folder(cx, LiveId(row.uid), &label).is_ok() {
+                    for &child in &children[index] {
+                        emit(tree, cx, rows, children, keep, locked, pinned, child);
+                    }
+                    tree.end_folder();
+                }
+            } else {
+                tree.file(cx, LiveId(row.uid), &label);
+            }
+        }
+        // The pin marks come from the same place the canvas badges
+        // do, refreshed on the same throttle — but the tree shows
+        // them whether or not a note card happens to be open.
+        self.refresh_badges(cx);
+        let pinned_uids: Vec<u64> =
+            self.badge_targets.iter().map(|(uid, _, _)| *uid).collect();
+        // Isolate: one root — the selection — instead of the app's.
+        // With nothing selected there is nothing to isolate, so the
+        // whole tree stands.
+        let isolate_root = if self.tree_isolate && self.isolate_uid != 0 {
+            self.tree_rows
+                .iter()
+                .position(|row| row.uid == self.isolate_uid)
+        } else {
+            None
+        };
+        match isolate_root {
+            Some(root) => {
+                // The isolated root has to be open or the subtree it
+                // was opened for is exactly what stays hidden.
+                if self.tree_rows[root].has_children {
+                    tree.set_folder_is_open(
+                        cx,
+                        LiveId(self.tree_rows[root].uid),
+                        true,
+                        Animate::No,
+                    );
+                }
+                emit(
+                    &mut tree,
+                    cx,
+                    &self.tree_rows,
+                    &self.tree_children,
+                    keep.as_ref(),
+                    self.isolate_uid,
+                    &pinned_uids,
+                    root,
+                );
+            }
+            None => {
+                for index in 0..self.tree_rows.len() {
+                    if self.tree_parents[index].is_none() {
                         emit(
                             &mut tree,
                             cx,
@@ -14537,1055 +14715,1154 @@ impl Tweaker {
                             keep.as_ref(),
                             self.isolate_uid,
                             &pinned_uids,
-                            root,
+                            index,
                         );
                     }
-                    None => {
-                        for index in 0..self.tree_rows.len() {
-                            if self.tree_parents[index].is_none() {
-                                emit(
-                                    &mut tree,
-                                    cx,
-                                    &self.tree_rows,
-                                    &self.tree_children,
-                                    keep.as_ref(),
-                                    self.isolate_uid,
-                                    &pinned_uids,
-                                    index,
-                                );
-                            }
-                        }
-                    }
                 }
-                if let Some(tries) = self.tree_scroll_tries {
-                    let vp = self.props_viewport.unwrap_or(band);
-                    match tree.take_reveal_y() {
-                        Some(y) if tries > 0 => {
-                            let top = vp.pos.y + 8.0;
-                            let bottom = vp.pos.y + vp.size.y - 40.0;
-                            if y < top || y > bottom {
-                                tree.scroll_by(cx, y - (vp.pos.y + vp.size.y * 0.33));
-                                tree.redraw(cx);
-                                self.tree_scroll_tries = Some(tries - 1);
-                            } else {
-                                self.tree_scroll_tries = None;
-                            }
-                        }
-                        _ => {
-                            self.tree_scroll_tries = None;
-                        }
-                    }
-                }
-                continue;
             }
-            let in_shader_tab = step_widget.widget_uid().0 == self.shader_list_uid;
-            let list_viewport = self.props_viewport;
-            let Some(mut list) = step_widget.borrow_mut::<PortalList>() else {
-                continue;
-            };
-            let entries = if in_shader_tab { &shader_entries } else { &entries_all };
-            let hits = if self.search_mode && !in_shader_tab {
-                self.search_hits(entries)
-            } else {
-                Vec::new()
-            };
-            let current_hit = (!hits.is_empty()).then(|| hits[self.search_hit % hits.len()]);
-            list.set_item_range(cx, 0, entries.len());
-            // A row can draw twice (TWEAKABLES + its home section); every
-            // draw registers its fields, so the sets start empty per frame.
-            for row in &mut self.rows {
-                row.comp_uids.clear();
-                row.alt_uids.clear();
-            }
-            while let Some(entry_id) = list.next_visible_item(cx) {
-                if entry_id >= entries.len() {
-                    continue;
-                }
-                let entry = entries[entry_id];
-                let template = match entry {
-                    VisKind::Section(..) => live_id!(SectionRow),
-                    VisKind::More(..) => live_id!(MoreRow),
-                    VisKind::Material(_) => live_id!(MaterialRow),
-                    VisKind::Size => live_id!(SizeRow),
-                    VisKind::Measured => live_id!(MeasuredRow),
-                    VisKind::Identity => live_id!(IdentityRow),
-                    VisKind::BoxInset(_) => live_id!(BoxRow),
-                    VisKind::FlowSpacing => live_id!(FlowRow),
-                    VisKind::AlignGrid => live_id!(AlignRow),
-                    VisKind::Group(_) => live_id!(GroupRow),
-                    VisKind::Container => live_id!(ContainerRow),
-                    VisKind::Absolute => live_id!(AbsRow),
-                    VisKind::GridTracks => live_id!(GridRow),
-                    VisKind::Cell => live_id!(CellRow),
-                    VisKind::TweakHeader(..) | VisKind::InputsHeader(_) => live_id!(SectionRow),
-                    VisKind::CascadeLevel(_) => live_id!(CascadeRow),
-                    VisKind::Prop(index) | VisKind::Tweakable(index) => match self.rows[index].struct_kind {
-                        StructKind::Vec2 | StructKind::Vec3 | StructKind::Vec4 => live_id!(VecRow),
-                        StructKind::Inset => live_id!(InsetRow),
-                        StructKind::Metrics => live_id!(MetricsRow),
-                        StructKind::NoEditor => live_id!(NoEditorRow),
-                        StructKind::None => match self.rows[index].kind {
-                            RowKind::Num => live_id!(NumRow),
-                            RowKind::Bool => live_id!(BoolRow),
-                            RowKind::Color => live_id!(ColorRow),
-                            RowKind::Text => live_id!(TextRow),
-                            RowKind::Info => live_id!(InfoRow),
-                        },
-                    },
-                };
-                let (item, existed) = list.item_with_existed(cx, entry_id, template);
-                if item.is_empty() {
-                    continue;
-                }
-                match entry {
-                    VisKind::Section(section, count, open) => {
-                        let title = if self.panel_tab == PanelTab::Theme {
-                            match section {
-                                SectionKind::Style => "Colours",
-                                SectionKind::Layout => "Spacing & sizes",
-                                SectionKind::Text => "Font sizes",
-                                _ => section.title(),
-                            }
-                        } else {
-                            section.title()
-                        };
-                        item.child(live_id!(title)).set_text(cx, title);
-                        item.child(live_id!(count))
-                            .set_text(cx, &format!("{count}{}", if open { "" } else { "  +" }));
-                    }
-                    VisKind::More(_, count) => {
-                        item.child(live_id!(title)).set_text(cx, &format!("+ show all ({count})"));
-                        item.child(live_id!(count)).set_text(cx, "");
-                    }
-                    VisKind::TweakHeader(count, open) => {
-                        item.child(live_id!(title)).set_text(cx, "Shader constants");
-                        item.child(live_id!(count))
-                            .set_text(cx, &format!("{count}{}", if open { "" } else { "  +" }));
-                    }
-                    VisKind::InputsHeader(count) => {
-                        item.child(live_id!(title)).set_text(cx, "Inputs");
-                        item.child(live_id!(count)).set_text(cx, &format!("{count}"));
-                    }
-                    VisKind::CascadeLevel(level) => {
-                        if let Some(lvl) = self.cascade.get(level).cloned() {
-                            let kind = cascade_icon_kind(&lvl.file);
-                            let head = item.child(live_id!(head));
-                            for (k, id) in [live_id!(ic_app), live_id!(ic_lib), live_id!(ic_theme), live_id!(ic_native)].into_iter().enumerate() {
-                                head.child(id).set_visible(cx, k == kind);
-                            }
-                            let chip = head.child(live_id!(chip));
-                            chip.child(live_id!(lbl)).set_text(cx, &format!("L{level}"));
-                            let color = Self::level_color(level);
-                            if let Some(mut chip) = chip.borrow_mut::<View>() {
-                                chip.draw_bg.set_dyn_instance(cx, live_id!(color), &rgba(color));
-                            }
-                            head.child(live_id!(loc)).set_text(cx, if lvl.file.is_empty() { "native" } else { &lvl.loc });
-                            let own: Vec<&str> = lvl.sets.iter().map(|(n, _)| n.as_str()).collect();
-                            let over: Vec<&str> = lvl.sets.iter().filter(|(_, o)| *o).map(|(n, _)| n.as_str()).collect();
-                            item.child(live_id!(sets_wrap)).set_visible(cx, !own.is_empty());
-                            item.child(live_id!(overridden_wrap)).set_visible(cx, !over.is_empty());
-                            item.child(live_id!(sets_wrap)).child(live_id!(sets)).set_text(cx, &if own.is_empty() { String::new() } else { format!("sets {}", own.join(" \u{00b7} ")) });
-                            item.child(live_id!(overridden_wrap)).child(live_id!(overridden)).set_text(cx, &if over.is_empty() {
-                                String::new()
-                            } else {
-                                // the closer level that wins each one
-                                let mut by: Vec<String> = Vec::new();
-                                for name in &over {
-                                    let at = self.origin_levels.get(*name).map(|l| format!("L{l}")).unwrap_or_default();
-                                    by.push(if at.is_empty() { name.to_string() } else { format!("{name} \u{2192} {at}") });
-                                }
-                                format!("overridden {}", by.join(" \u{00b7} "))
-                            });
-                        }
-                    }
-                    VisKind::Material(mi) => {
-                        let layer = self.materials.get(mi).cloned().unwrap_or_default();
-                        item.child(live_id!(name)).set_text(cx, &layer);
-                        let sw_ref = item.child(live_id!(swatch_bg)).child(live_id!(swatch));
-                        let sw_opt = sw_ref.borrow_mut::<TweakMaterialSwatch>();
-                        if let Some(mut sw) = sw_opt {
-                            sw.clip = list_viewport;
-                            if sw.applied_gen != self.rows_gen || sw.layer != layer || sw.mirror_uid != self.rows_uid {
-                                let widget =
-                                    cx.widget_tree().widget(WidgetUid(self.rows_uid));
-                                if !widget.is_empty() {
-                                    sw.mirror_uid = widget.widget_uid().0;
-                                    sw.mirror_primary = self.materials.first().is_some_and(|m| *m == layer);
-                                    sw.mirror_layer = layer.clone();
-                                    sw.applied_gen = self.rows_gen;
-                                    sw.layer = layer;
-                                }
-                            }
-                        }
-                    }
-                    VisKind::Identity => {
-                        let sel = session().lock().unwrap().pinned.clone();
-                        let (name, wanted, ty) = match sel {
-                            Some(sel) => {
-                                let reference = self.sel_ref(cx, sel.uid);
-                                let wanted = {
-                                    let mut s = session().lock().unwrap();
-                                    s.load_renames();
-                                    s.renames
-                                        .iter()
-                                        .find(|r| r.reference == reference)
-                                        .map(|r| r.to.clone())
-                                };
-                                (tree_name_of(cx, sel.uid), wanted, sel.ty)
-                            }
-                            None => (String::new(), None, String::new()),
-                        };
-                        let field = item.child(live_id!(name_field));
-                        self.identity_uid = field.widget_uid().0;
-                        // A name that has been asked for but not yet carried
-                        // out shows in amber: it is what the person wants the
-                        // widget called, not what it is called.
-                        let color: Vec4f = if wanted.is_some() {
-                            vec4(1.0, 0.78, 0.29, 1.0)
-                        } else {
-                            vec4(0.902, 0.902, 0.902, 1.0)
-                        };
-                        if let Some(mut field) = field.borrow_mut::<crate::TextInput>() {
-                            field.draw_text.color = color;
-                        }
-                        // Never while it is being typed in.
-                        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                            field.set_text(cx, wanted.as_deref().unwrap_or(&name));
-                        }
-                        item.child(live_id!(type_label)).set_text(cx, &ty);
-                    }
-                    VisKind::Measured => {
-                        // Straight off the selection: what the layout gave,
-                        // in the unit the size fields take, and — only when
-                        // the screen is not 1:1, where the two differ — the
-                        // device pixels it actually covers.
-                        let rect = session()
-                            .lock()
-                            .unwrap()
-                            .pinned
-                            .as_ref()
-                            .map(|p| p.rect)
-                            .unwrap_or_default();
-                        let dpi = cx.current_dpi_factor();
-                        let text = if rect.size.x <= 0.0 && rect.size.y <= 0.0 {
-                            String::new()
-                        } else if (dpi - 1.0).abs() < 0.001 {
-                            format!(
-                                "measured {} \u{00d7} {} px",
-                                fmt_measure(rect.size.x),
-                                fmt_measure(rect.size.y)
-                            )
-                        } else {
-                            format!(
-                                "measured {} \u{00d7} {} = {} \u{00d7} {} device px",
-                                fmt_measure(rect.size.x),
-                                fmt_measure(rect.size.y),
-                                fmt_measure((rect.size.x * dpi).round()),
-                                fmt_measure((rect.size.y * dpi).round())
-                            )
-                        };
-                        item.child(live_id!(measured)).set_text(cx, &text);
-                    }
-                    VisKind::Size => {
-                        item.child(live_id!(name)).set_text(cx, "size");
-                        let size_col = item.child(live_id!(size_col));
-                        for (axis, row_id, seg_id, input_id, segs, lines, fields) in [
-                            (
-                                "width",
-                                live_id!(w_row),
-                                live_id!(w_seg),
-                                live_id!(w_input),
-                                [live_id!(w_fill), live_id!(w_fit), live_id!(w_fix)],
-                                [live_id!(w_clamp), live_id!(w_grow), live_id!(w_basis)],
-                                [live_id!(w_min), live_id!(w_max), live_id!(w_weight), live_id!(w_shrink), live_id!(w_basis_in)],
-                            ),
-                            (
-                                "height",
-                                live_id!(h_row),
-                                live_id!(h_seg),
-                                live_id!(h_input),
-                                [live_id!(h_fill), live_id!(h_fit), live_id!(h_fix)],
-                                [live_id!(h_clamp), live_id!(h_grow), live_id!(h_basis)],
-                                [live_id!(h_min), live_id!(h_max), live_id!(h_weight), live_id!(h_shrink), live_id!(h_basis_in)],
-                            ),
-                        ] {
-                            let row = size_col.child(row_id);
-                            // The row is ONE value now -- `Size.Fill{..}`,
-                            // `Size.Fixed(200)`, `"50%"` -- read as such.
-                            let size = parse_size_text(self.row_value(axis).unwrap_or("Fit"));
-                            let fixed = match &size {
-                                SizeText::Fixed(v) => Some(*v),
-                                _ => None,
-                            };
-                            // The autolayout convention: Fill spreads
-                            // (arrows out), Fit hugs (arrows in), and the
-                            // third is a size in the person's own words --
-                            // a number of points, `50%`, `25vw`, or an
-                            // expression -- which the field then shows.
-                            let seg = row.child(seg_id);
-                            let labels = ["\u{2194}", "\u{2192}\u{2190}", "#"];
-                            let active = match size {
-                                SizeText::Fill { .. } => 0,
-                                SizeText::Fit => 1,
-                                _ => 2,
-                            };
-                            for (i, seg_child) in segs.into_iter().enumerate() {
-                                let btn = seg.child(seg_child);
-                                btn.set_text(cx, labels[i]);
-                                set_button_fill(cx, btn.clone(), i == active);
-                                let chunk = match i {
-                                    0 => format!("{axis}: Fill"),
-                                    1 => format!("{axis}: Fit"),
-                                    _ => format!(
-                                        "{axis}: {}",
-                                        fixed.map(fmt_f64).unwrap_or_else(|| "100".into())
-                                    ),
-                                };
-                                self.composite_clicks.push((btn.widget_uid().0, chunk));
-                            }
-                            let input = row.child(input_id);
-                            if input.area() == Area::Empty || !cx.has_key_focus(input.area())
-                            {
-                                input.set_text(cx, &size.field_text());
-                            }
-                            self.composite_fields
-                                .push((input.widget_uid().0, axis.to_string()));
-                            // The content-box clamps. A row only exists once
-                            // a bound is set, so no row reads as none.
-                            let clamp = size_col.child(lines[0]);
-                            for (child, prop) in
-                                [(fields[0], format!("min_{axis}")), (fields[1], format!("max_{axis}"))]
-                            {
-                                let field = clamp.child(child);
-                                if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                                    let text = self.row_value(&prop).map(bound_text).unwrap_or_default();
-                                    field.set_text(cx, &text);
-                                }
-                                self.composite_fields.push((field.widget_uid().0, prop));
-                            }
-                            // A Fill's own fields, on their lines under the
-                            // axis; the lines are not there for anything else.
-                            let fill = match &size {
-                                SizeText::Fill(fill) => Some(fill.clone()),
-                                _ => None,
-                            };
-                            let grow = size_col.child(lines[1]);
-                            let basis = size_col.child(lines[2]);
-                            grow.set_visible(cx, fill.is_some());
-                            basis.set_visible(cx, fill.is_some());
-                            if let Some(fill) = fill {
-                                for (child, key, value) in
-                                    [(fields[2], "weight", fill.weight), (fields[3], "shrink", fill.shrink)]
-                                {
-                                    let field = grow.child(child);
-                                    if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                                        input.set_value(cx, value);
-                                    }
-                                    self.composite_fields
-                                        .push((field.widget_uid().0, format!("{axis}#{key}")));
-                                }
-                                let field = basis.child(fields[4]);
-                                if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                                    field.set_text(cx, &fill.basis);
-                                }
-                                self.composite_fields
-                                    .push((field.widget_uid().0, format!("{axis}#basis")));
-                            }
-                        }
-                        // The aspect, width over height, under both axes.
-                        let field = size_col.child(live_id!(aspect_row)).child(live_id!(aspect_in));
-                        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                            let text = self
-                                .row_value("aspect")
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .map(fmt_f64)
-                                .unwrap_or_default();
-                            field.set_text(cx, &text);
-                        }
-                        self.composite_fields.push((field.widget_uid().0, "aspect".to_string()));
-                    }
-                    VisKind::BoxInset(kind) => {
-                        let base = kind.prop();
-                        item.child(live_id!(name)).set_text(cx, base);
-                        let all = self
-                            .row_value(base)
-                            .and_then(|v| v.parse::<f64>().ok());
-                        let box_col = item.child(live_id!(box_col));
-                        let legs = [
-                            (live_id!(mid_row), live_id!(leg_left), "left"),
-                            (live_id!(top_row), live_id!(leg_top), "top"),
-                            (live_id!(mid_row), live_id!(leg_right), "right"),
-                            (live_id!(bot_row), live_id!(leg_bottom), "bottom"),
-                        ];
-                        for (row, child, leg) in legs {
-                            let prop = format!("{base}.{leg}");
-                            let value = self
-                                .row_value(&prop)
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .or(all)
-                                .unwrap_or(0.0);
-                            let field = box_col.child(row).child(child);
-                            if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                                input.set_value(cx, value);
-                            }
-                            self.composite_fields.push((field.widget_uid().0, prop));
-                        }
-                        let link = item.child(live_id!(link));
-                        let link_index = (kind == BoxKind::Padding) as usize;
-                        if let Some(mut check) = link.borrow_mut::<CheckBox>() {
-                            check.set_active(cx, self.box_link[link_index], Animate::No);
-                        }
-                        self.box_link_uids[link_index] = link.widget_uid().0;
-                    }
-                    VisKind::FlowSpacing => {
-                        item.child(live_id!(name)).set_text(cx, "flow");
-                        // The row is one value -- `Flow.Right{wrap: true ..}`
-                        // -- and every button writes the whole of it back.
-                        let flow = parse_flow_text(self.row_value("flow").unwrap_or(""));
-                        let col = item.child(live_id!(flow_col));
-                        let dir_row = col.child(live_id!(dir_row));
-                        let seg = dir_row.child(live_id!(flow_seg));
-                        let dirs = [
-                            (live_id!(f_right), "\u{2192}", FlowDir::Right),
-                            (live_id!(f_down), "\u{2193}", FlowDir::Down),
-                            (live_id!(f_over), "stack", FlowDir::Overlay),
-                        ];
-                        for (child, label, dir) in dirs {
-                            let btn = seg.child(child);
-                            btn.set_text(cx, label);
-                            set_button_fill(cx, btn.clone(), flow.dir == dir);
-                            self.composite_clicks
-                                .push((btn.widget_uid().0, flow.with_dir(dir).chunk()));
-                        }
-                        let wrap_btn = dir_row.child(live_id!(f_wrap));
-                        wrap_btn.set_text(cx, "wrap");
-                        set_button_fill(cx, wrap_btn.clone(), flow.wraps());
-                        self.composite_clicks
-                            .push((wrap_btn.widget_uid().0, flow.toggled_wrap().chunk()));
-                        // How a row lines up only means anything left to
-                        // right; the segment is not shown otherwise.
-                        let ra_seg = dir_row.child(live_id!(ra_seg));
-                        ra_seg.set_visible(cx, flow.dir == FlowDir::Right);
-                        let aligns = [
-                            (live_id!(ra_top), "\u{2191}", RowAlignText::Top),
-                            (live_id!(ra_mid), "\u{2195}", RowAlignText::Center),
-                            (live_id!(ra_bottom), "\u{2193}", RowAlignText::Bottom),
-                        ];
-                        for (child, label, row_align) in aligns {
-                            let btn = ra_seg.child(child);
-                            btn.set_text(cx, label);
-                            set_button_fill(
-                                cx,
-                                btn.clone(),
-                                flow.dir == FlowDir::Right && flow.row_align == row_align,
-                            );
-                            self.composite_clicks
-                                .push((btn.widget_uid().0, flow.with_row_align(row_align).chunk()));
-                        }
-                        // The gaps: between children, and between wrapped
-                        // rows. A Label flows its text but has no spacing,
-                        // so the line only shows where there is one to set.
-                        let gap_row = col.child(live_id!(gap_row));
-                        gap_row.set_visible(cx, self.row_index("spacing").is_some());
-                        let field = gap_row.child(live_id!(spacing_input));
-                        if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                            let v = self
-                                .row_value("spacing")
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .unwrap_or(0.0);
-                            input.set_value(cx, v);
-                        }
-                        self.composite_fields
-                            .push((field.widget_uid().0, "spacing".into()));
-                        let wrap_box = gap_row.child(live_id!(wrap_box));
-                        wrap_box.set_visible(
-                            cx,
-                            flow.wraps() && self.row_index("wrap_spacing").is_some(),
-                        );
-                        let field = wrap_box.child(live_id!(wrap_input));
-                        if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                            let v = self
-                                .row_value("wrap_spacing")
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .unwrap_or(0.0);
-                            input.set_value(cx, v);
-                        }
-                        self.composite_fields
-                            .push((field.widget_uid().0, "wrap_spacing".into()));
-                    }
-                    VisKind::AlignGrid => if self.sel_is_grid {
-                        // A Grid aligns each child inside its cell: along
-                        // the columns and along the rows, stretch included.
-                        item.child(live_id!(name)).set_text(cx, "cells");
-                        let col = item.child(live_id!(align_col));
-                        col.child(live_id!(space_row)).set_visible(cx, false);
-                        for (row_id, seg_id, axis_id, prop, arrow, ids) in [
-                            (
-                                live_id!(just_row),
-                                live_id!(just_seg),
-                                live_id!(just_axis),
-                                "justify_items",
-                                "",
-                                [live_id!(j_stretch), live_id!(j_start), live_id!(j_mid), live_id!(j_end)],
-                            ),
-                            (
-                                live_id!(cross_row),
-                                live_id!(cross_seg),
-                                live_id!(cross_axis),
-                                "align_items",
-                                "",
-                                [live_id!(c_stretch), live_id!(c_start), live_id!(c_mid), live_id!(c_end)],
-                            ),
-                        ] {
-                            let row = col.child(row_id);
-                            row.child(axis_id).set_text(cx, arrow);
-                            let current = self
-                                .row_value(prop)
-                                .map(|v| v.rsplit('.').next().unwrap_or("").to_string())
-                                .unwrap_or_else(|| "Stretch".to_string());
-                            let seg = row.child(seg_id);
-                            for (child, label, variant) in [
-                                (ids[0], "stretch", "Stretch"),
-                                (ids[1], "start", "Start"),
-                                (ids[2], "centre", "Center"),
-                                (ids[3], "end", "End"),
-                            ] {
-                                let btn = seg.child(child);
-                                btn.set_visible(cx, true);
-                                btn.set_text(cx, label);
-                                set_button_fill(cx, btn.clone(), current == variant);
-                                self.composite_clicks
-                                    .push((btn.widget_uid().0, format!("{prop}: CellAlign.{variant}")));
-                            }
-                        }
+        }
+        if let Some(tries) = self.tree_scroll_tries {
+            let vp = self.props_viewport.unwrap_or(band);
+            match tree.take_reveal_y() {
+                Some(y) if tries > 0 => {
+                    let top = vp.pos.y + 8.0;
+                    let bottom = vp.pos.y + vp.size.y - 40.0;
+                    if y < top || y > bottom {
+                        tree.scroll_by(cx, y - (vp.pos.y + vp.size.y * 0.33));
+                        tree.redraw(cx);
+                        self.tree_scroll_tries = Some(tries - 1);
                     } else {
-                            item.child(live_id!(name)).set_text(cx, "align");
-                            let ax = self
-                                .row_value("align.x")
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .unwrap_or(0.0);
-                            let ay = self
-                                .row_value("align.y")
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .unwrap_or(0.0);
-                            // Which axis is along the flow and which across
-                            // follows the direction; the labels carry the arrow.
-                            let dir = parse_flow_text(self.row_value("flow").unwrap_or("")).dir;
-                            let down = dir == FlowDir::Down;
-                            let (main, cross) = if down { (ay, ax) } else { (ax, ay) };
-                            let distribute = self
-                                .row_value("distribute")
-                                .map(|v| v.rsplit('.').next().unwrap_or("").to_string())
-                                .unwrap_or_else(|| "Start".to_string());
-                            let col = item.child(live_id!(align_col));
-                            col.child(live_id!(space_row)).set_visible(cx, true);
-                            let just_row = col.child(live_id!(just_row));
-                            just_row
-                                .child(live_id!(just_axis))
-                                .set_text(cx, if down { "\u{2195}" } else { "\u{2194}" });
-                            let seg = just_row.child(live_id!(just_seg));
-                            seg.child(live_id!(j_stretch)).set_visible(cx, false);
-                            for (child, label, value) in [
-                                (live_id!(j_start), "start", 0.0),
-                                (live_id!(j_mid), "centre", 0.5),
-                                (live_id!(j_end), "end", 1.0),
-                            ] {
-                                let btn = seg.child(child);
-                                btn.set_text(cx, label);
-                                set_button_fill(
-                                    cx,
-                                    btn.clone(),
-                                    distribute == "Start" && (main - value).abs() < 0.25,
-                                );
-                                let (x, y) = if down { (ax, value) } else { (value, ay) };
-                                self.composite_clicks.push((
-                                    btn.widget_uid().0,
-                                    format!(
-                                        "align: Align{{x: {} y: {}}} distribute: Distribute.Start",
-                                        fmt_f64(x),
-                                        fmt_f64(y)
-                                    ),
-                                ));
-                            }
-                            let seg = col.child(live_id!(space_row)).child(live_id!(space_seg));
-                            for (child, label, variant) in [
-                                (live_id!(s_between), "between", "SpaceBetween"),
-                                (live_id!(s_around), "around", "SpaceAround"),
-                                (live_id!(s_evenly), "evenly", "SpaceEvenly"),
-                            ] {
-                                let btn = seg.child(child);
-                                btn.set_text(cx, label);
-                                set_button_fill(cx, btn.clone(), distribute == variant);
-                                self.composite_clicks
-                                    .push((btn.widget_uid().0, format!("distribute: Distribute.{variant}")));
-                            }
-                            let cross_row = col.child(live_id!(cross_row));
-                            cross_row
-                                .child(live_id!(cross_axis))
-                                .set_text(cx, if down { "\u{2194}" } else { "\u{2195}" });
-                            let seg = cross_row.child(live_id!(cross_seg));
-                            seg.child(live_id!(c_stretch)).set_visible(cx, false);
-                            for (child, label, value) in [
-                                (live_id!(c_start), "start", 0.0),
-                                (live_id!(c_mid), "centre", 0.5),
-                                (live_id!(c_end), "end", 1.0),
-                            ] {
-                                let btn = seg.child(child);
-                                btn.set_text(cx, label);
-                                set_button_fill(cx, btn.clone(), (cross - value).abs() < 0.25);
-                                let (x, y) = if down { (value, ay) } else { (ax, value) };
-                                self.composite_clicks.push((
-                                    btn.widget_uid().0,
-                                    format!("align: Align{{x: {} y: {}}}", fmt_f64(x), fmt_f64(y)),
-                                ));
-                            }
-                        }
-                    VisKind::GridTracks => {
-                        item.child(live_id!(name)).set_text(cx, "grid");
-                        let col = item.child(live_id!(grid_col));
-                        // The tracks, as the CSS they were written in.
-                        for (row_id, input_id, prop) in [
-                            (live_id!(cols_row), live_id!(cols_in), "columns"),
-                            (live_id!(rows_row), live_id!(rows_in), "rows"),
-                        ] {
-                            let field = col.child(row_id).child(input_id);
-                            if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                                field.set_text(cx, &quoted_list_text(self.row_value(prop).unwrap_or(""), " "));
-                            }
-                            self.composite_fields.push((field.widget_uid().0, prop.to_string()));
-                        }
-                        let gaps = col.child(live_id!(gaps_row));
-                        for (child, prop) in
-                            [(live_id!(gap_col), "column_gap"), (live_id!(gap_row_in), "row_gap")]
-                        {
-                            let field = gaps.child(child);
-                            if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                                let v = self
-                                    .row_value(prop)
-                                    .and_then(|v| v.parse::<f64>().ok())
-                                    .unwrap_or(0.0);
-                                input.set_value(cx, v);
-                            }
-                            self.composite_fields.push((field.widget_uid().0, prop.to_string()));
-                        }
-                        // Which way the cells without a place are filled in.
-                        let auto = self
-                            .row_value("auto_flow")
-                            .map(|v| v.rsplit('.').next().unwrap_or("").to_string())
-                            .unwrap_or_else(|| "Row".to_string());
-                        let seg = col.child(live_id!(fill_row)).child(live_id!(fill_seg));
-                        for (child, label, variant) in [
-                            (live_id!(f_rows), "by row", "Row"),
-                            (live_id!(f_cols), "by column", "Column"),
-                        ] {
-                            let btn = seg.child(child);
-                            btn.set_text(cx, label);
-                            set_button_fill(cx, btn.clone(), auto == variant);
-                            self.composite_clicks
-                                .push((btn.widget_uid().0, format!("auto_flow: AutoFlow.{variant}")));
-                        }
-                        let field = col.child(live_id!(areas_row)).child(live_id!(areas_in));
-                        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                            field.set_text(cx, &quoted_list_text(self.row_value("areas").unwrap_or(""), " / "));
-                        }
-                        self.composite_fields.push((field.widget_uid().0, "areas".to_string()));
+                        self.tree_scroll_tries = None;
                     }
-                    VisKind::Cell => {
-                        item.child(live_id!(name)).set_text(cx, "cell");
-                        let cell = self.cell_text();
-                        let col = item.child(live_id!(cell_col));
-                        for (row_id, child, key, value) in [
-                            (live_id!(place_row), live_id!(cell_c), "col", cell.col),
-                            (live_id!(place_row), live_id!(cell_r), "row", cell.row),
-                            (live_id!(span_row), live_id!(cell_cs), "col_span", cell.col_span),
-                            (live_id!(span_row), live_id!(cell_rs), "row_span", cell.row_span),
-                        ] {
-                            let field = col.child(row_id).child(child);
-                            if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                                input.set_value(cx, value as f64);
-                            }
-                            self.composite_fields
-                                .push((field.widget_uid().0, format!("cell#{key}")));
-                        }
-                        let field = col.child(live_id!(area_row)).child(live_id!(cell_area));
-                        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                            field.set_text(cx, &cell.area);
-                        }
-                        self.composite_fields
-                            .push((field.widget_uid().0, "cell#area".to_string()));
+                }
+                _ => {
+                    self.tree_scroll_tries = None;
+                }
+            }
+        }
+    }
+
+    /// A section heading: its title and how many rows it holds.
+    #[inline(never)]
+    fn draw_section_row(&mut self, cx: &mut Cx2d, item: &WidgetRef, section: SectionKind, count: usize, open: bool) {
+        let title = if self.panel_tab == PanelTab::Theme {
+            match section {
+                SectionKind::Style => "Colours",
+                SectionKind::Layout => "Spacing & sizes",
+                SectionKind::Text => "Font sizes",
+                _ => section.title(),
+            }
+        } else {
+            section.title()
+        };
+        item.child(id!(title)).set_text(cx, title);
+        item.child(id!(count))
+            .set_text(cx, &format!("{count}{}", if open { "" } else { "  +" }));
+    }
+
+    /// One level of the cascade: where it is written and what it sets.
+    #[inline(never)]
+    fn draw_cascade_row(&mut self, cx: &mut Cx2d, item: &WidgetRef, level: usize) {
+        if let Some(lvl) = self.cascade.get(level) {
+            let kind = cascade_icon_kind(&lvl.file);
+            let head = item.child(id!(head));
+            for (k, id) in [id!(ic_app), id!(ic_lib), id!(ic_theme), id!(ic_native)].into_iter().enumerate() {
+                head.child(id).set_visible(cx, k == kind);
+            }
+            let chip = head.child(id!(chip));
+            chip.child(id!(lbl)).set_text(cx, &format!("L{level}"));
+            let color = Self::level_color(level);
+            if let Some(mut chip) = chip.borrow_mut::<View>() {
+                chip.draw_bg.set_dyn_instance(cx, id!(color), &rgba(color));
+            }
+            head.child(id!(loc)).set_text(cx, if lvl.file.is_empty() { "native" } else { &lvl.loc });
+            let own: Vec<&str> = lvl.sets.iter().map(|(n, _)| n.as_str()).collect();
+            let over: Vec<&str> = lvl.sets.iter().filter(|(_, o)| *o).map(|(n, _)| n.as_str()).collect();
+            item.child(id!(sets_wrap)).set_visible(cx, !own.is_empty());
+            item.child(id!(overridden_wrap)).set_visible(cx, !over.is_empty());
+            item.child(id!(sets_wrap)).child(id!(sets)).set_text(cx, &if own.is_empty() { String::new() } else { format!("sets {}", own.join(" \u{00b7} ")) });
+            item.child(id!(overridden_wrap)).child(id!(overridden)).set_text(cx, &if over.is_empty() {
+                String::new()
+            } else {
+                // the closer level that wins each one
+                let mut by: Vec<String> = Vec::new();
+                for name in &over {
+                    let at = self.origin_levels.get(*name).map(|l| format!("L{l}")).unwrap_or_default();
+                    by.push(if at.is_empty() { name.to_string() } else { format!("{name} \u{2192} {at}") });
+                }
+                format!("overridden {}", by.join(" \u{00b7} "))
+            });
+        }
+    }
+
+    /// A material card: the draw layer's name and its live swatch.
+    #[inline(never)]
+    fn draw_material_row(&mut self, cx: &mut Cx2d, item: &WidgetRef, mi: usize, list_viewport: Option<Rect>) {
+        let layer = self.materials.get(mi).cloned().unwrap_or_default();
+        item.child(id!(name)).set_text(cx, &layer);
+        let sw_ref = item.child(id!(swatch_bg)).child(id!(swatch));
+        let sw_opt = sw_ref.borrow_mut::<TweakMaterialSwatch>();
+        if let Some(mut sw) = sw_opt {
+            sw.clip = list_viewport;
+            if sw.applied_gen != self.rows_gen || sw.layer != layer || sw.mirror_uid != self.rows_uid {
+                let widget =
+                    cx.widget_tree().widget(WidgetUid(self.rows_uid));
+                if !widget.is_empty() {
+                    sw.mirror_uid = widget.widget_uid().0;
+                    sw.mirror_primary = self.materials.first().is_some_and(|m| *m == layer);
+                    sw.mirror_layer = layer.clone();
+                    sw.applied_gen = self.rows_gen;
+                    sw.layer = layer;
+                }
+            }
+        }
+    }
+
+    /// The selection's name, editable, and its type.
+    #[inline(never)]
+    fn draw_identity_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        let sel = session().lock().unwrap().pinned.clone();
+        let (name, wanted, ty) = match sel {
+            Some(sel) => {
+                let reference = self.sel_ref(cx, sel.uid);
+                let wanted = {
+                    let mut s = session().lock().unwrap();
+                    s.load_renames();
+                    s.renames
+                        .iter()
+                        .find(|r| r.reference == reference)
+                        .map(|r| r.to.clone())
+                };
+                (tree_name_of(cx, sel.uid), wanted, sel.ty)
+            }
+            None => (String::new(), None, String::new()),
+        };
+        let field = item.child(id!(name_field));
+        self.identity_uid = field.widget_uid().0;
+        // A name that has been asked for but not yet carried
+        // out shows in amber: it is what the person wants the
+        // widget called, not what it is called.
+        let color: Vec4f = if wanted.is_some() {
+            vec4(1.0, 0.78, 0.29, 1.0)
+        } else {
+            vec4(0.902, 0.902, 0.902, 1.0)
+        };
+        if let Some(mut field) = field.borrow_mut::<crate::TextInput>() {
+            field.draw_text.color = color;
+        }
+        // Never while it is being typed in.
+        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+            field.set_text(cx, wanted.as_deref().unwrap_or(&name));
+        }
+        item.child(id!(type_label)).set_text(cx, &ty);
+    }
+
+    /// The measured size of the selection.
+    #[inline(never)]
+    fn draw_measured_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        // Straight off the selection: what the layout gave,
+        // in the unit the size fields take, and — only when
+        // the screen is not 1:1, where the two differ — the
+        // device pixels it actually covers.
+        let rect = session()
+            .lock()
+            .unwrap()
+            .pinned
+            .as_ref()
+            .map(|p| p.rect)
+            .unwrap_or_default();
+        let dpi = cx.current_dpi_factor();
+        let text = if rect.size.x <= 0.0 && rect.size.y <= 0.0 {
+            String::new()
+        } else if (dpi - 1.0).abs() < 0.001 {
+            format!(
+                "measured {} \u{00d7} {} px",
+                fmt_measure(rect.size.x),
+                fmt_measure(rect.size.y)
+            )
+        } else {
+            format!(
+                "measured {} \u{00d7} {} = {} \u{00d7} {} device px",
+                fmt_measure(rect.size.x),
+                fmt_measure(rect.size.y),
+                fmt_measure((rect.size.x * dpi).round()),
+                fmt_measure((rect.size.y * dpi).round())
+            )
+        };
+        item.child(id!(measured)).set_text(cx, &text);
+    }
+
+    /// Width, height and aspect, each with its mode and bounds.
+    #[inline(never)]
+    fn draw_size_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "size");
+        let size_col = item.child(id!(size_col));
+        for (axis, row_id, seg_id, input_id, segs, lines, fields) in [
+            (
+                "width",
+                id!(w_row),
+                id!(w_seg),
+                id!(w_input),
+                [id!(w_fill), id!(w_fit), id!(w_fix)],
+                [id!(w_clamp), id!(w_grow), id!(w_basis)],
+                [id!(w_min), id!(w_max), id!(w_weight), id!(w_shrink), id!(w_basis_in)],
+            ),
+            (
+                "height",
+                id!(h_row),
+                id!(h_seg),
+                id!(h_input),
+                [id!(h_fill), id!(h_fit), id!(h_fix)],
+                [id!(h_clamp), id!(h_grow), id!(h_basis)],
+                [id!(h_min), id!(h_max), id!(h_weight), id!(h_shrink), id!(h_basis_in)],
+            ),
+        ] {
+            let row = size_col.child(row_id);
+            // The row is ONE value now -- `Size.Fill{..}`,
+            // `Size.Fixed(200)`, `"50%"` -- read as such.
+            let size = parse_size_text(self.row_value(axis).unwrap_or("Fit"));
+            let fixed = match &size {
+                SizeText::Fixed(v) => Some(*v),
+                _ => None,
+            };
+            // The autolayout convention: Fill spreads
+            // (arrows out), Fit hugs (arrows in), and the
+            // third is a size in the person's own words --
+            // a number of points, `50%`, `25vw`, or an
+            // expression -- which the field then shows.
+            let seg = row.child(seg_id);
+            let labels = ["\u{2194}", "\u{2192}\u{2190}", "#"];
+            let active = match size {
+                SizeText::Fill { .. } => 0,
+                SizeText::Fit => 1,
+                _ => 2,
+            };
+            for (i, seg_child) in segs.into_iter().enumerate() {
+                let btn = seg.child(seg_child);
+                btn.set_text(cx, labels[i]);
+                set_button_fill(cx, btn.clone(), i == active);
+                let chunk = match i {
+                    0 => format!("{axis}: Fill"),
+                    1 => format!("{axis}: Fit"),
+                    _ => format!(
+                        "{axis}: {}",
+                        fixed.map(fmt_f64).unwrap_or_else(|| "100".into())
+                    ),
+                };
+                self.composite_clicks.push((btn.widget_uid().0, chunk));
+            }
+            let input = row.child(input_id);
+            if input.area() == Area::Empty || !cx.has_key_focus(input.area())
+            {
+                input.set_text(cx, &size.field_text());
+            }
+            self.composite_fields
+                .push((input.widget_uid().0, axis.to_string()));
+            // The content-box clamps. A row only exists once
+            // a bound is set, so no row reads as none.
+            let clamp = size_col.child(lines[0]);
+            for (child, prop) in
+                [(fields[0], format!("min_{axis}")), (fields[1], format!("max_{axis}"))]
+            {
+                let field = clamp.child(child);
+                if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+                    let text = self.row_value(&prop).map(bound_text).unwrap_or_default();
+                    field.set_text(cx, &text);
+                }
+                self.composite_fields.push((field.widget_uid().0, prop));
+            }
+            // A Fill's own fields, on their lines under the
+            // axis; the lines are not there for anything else.
+            let fill = match &size {
+                SizeText::Fill(fill) => Some(fill.clone()),
+                _ => None,
+            };
+            let grow = size_col.child(lines[1]);
+            let basis = size_col.child(lines[2]);
+            grow.set_visible(cx, fill.is_some());
+            basis.set_visible(cx, fill.is_some());
+            if let Some(fill) = fill {
+                for (child, key, value) in
+                    [(fields[2], "weight", fill.weight), (fields[3], "shrink", fill.shrink)]
+                {
+                    let field = grow.child(child);
+                    if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+                        input.set_value(cx, value);
                     }
-                    VisKind::Group(kind) => {
-                        item.child(live_id!(title)).set_text(
-                            cx,
-                            match kind {
-                                GroupKind::Item => "in its parent",
-                                GroupKind::Container => "its children",
-                            },
-                        );
+                    self.composite_fields
+                        .push((field.widget_uid().0, format!("{axis}#{key}")));
+                }
+                let field = basis.child(fields[4]);
+                if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+                    field.set_text(cx, &fill.basis);
+                }
+                self.composite_fields
+                    .push((field.widget_uid().0, format!("{axis}#basis")));
+            }
+        }
+        // The aspect, width over height, under both axes.
+        let field = size_col.child(id!(aspect_row)).child(id!(aspect_in));
+        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+            let text = self
+                .row_value("aspect")
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(fmt_f64)
+                .unwrap_or_default();
+            field.set_text(cx, &text);
+        }
+        self.composite_fields.push((field.widget_uid().0, "aspect".to_string()));
+    }
+
+    /// A four-sided margin or padding editor.
+    #[inline(never)]
+    fn draw_box_row(&mut self, cx: &mut Cx2d, item: &WidgetRef, kind: BoxKind) {
+        let base = kind.prop();
+        item.child(id!(name)).set_text(cx, base);
+        let all = self
+            .row_value(base)
+            .and_then(|v| v.parse::<f64>().ok());
+        let box_col = item.child(id!(box_col));
+        let legs = [
+            (id!(mid_row), id!(leg_left), "left"),
+            (id!(top_row), id!(leg_top), "top"),
+            (id!(mid_row), id!(leg_right), "right"),
+            (id!(bot_row), id!(leg_bottom), "bottom"),
+        ];
+        for (row, child, leg) in legs {
+            let prop = format!("{base}.{leg}");
+            let value = self
+                .row_value(&prop)
+                .and_then(|v| v.parse::<f64>().ok())
+                .or(all)
+                .unwrap_or(0.0);
+            let field = box_col.child(row).child(child);
+            if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+                input.set_value(cx, value);
+            }
+            self.composite_fields.push((field.widget_uid().0, prop));
+        }
+        let link = item.child(id!(link));
+        let link_index = (kind == BoxKind::Padding) as usize;
+        if let Some(mut check) = link.borrow_mut::<CheckBox>() {
+            check.set_active(cx, self.box_link[link_index], Animate::No);
+        }
+        self.box_link_uids[link_index] = link.widget_uid().0;
+    }
+
+    /// The flow direction, wrap, row alignment and gaps.
+    #[inline(never)]
+    fn draw_flow_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "flow");
+        // The row is one value -- `Flow.Right{wrap: true ..}`
+        // -- and every button writes the whole of it back.
+        let flow = parse_flow_text(self.row_value("flow").unwrap_or(""));
+        let col = item.child(id!(flow_col));
+        let dir_row = col.child(id!(dir_row));
+        let seg = dir_row.child(id!(flow_seg));
+        let dirs = [
+            (id!(f_right), "\u{2192}", FlowDir::Right),
+            (id!(f_down), "\u{2193}", FlowDir::Down),
+            (id!(f_over), "stack", FlowDir::Overlay),
+        ];
+        for (child, label, dir) in dirs {
+            let btn = seg.child(child);
+            btn.set_text(cx, label);
+            set_button_fill(cx, btn.clone(), flow.dir == dir);
+            self.composite_clicks
+                .push((btn.widget_uid().0, flow.with_dir(dir).chunk()));
+        }
+        let wrap_btn = dir_row.child(id!(f_wrap));
+        wrap_btn.set_text(cx, "wrap");
+        set_button_fill(cx, wrap_btn.clone(), flow.wraps());
+        self.composite_clicks
+            .push((wrap_btn.widget_uid().0, flow.toggled_wrap().chunk()));
+        // How a row lines up only means anything left to
+        // right; the segment is not shown otherwise.
+        let ra_seg = dir_row.child(id!(ra_seg));
+        ra_seg.set_visible(cx, flow.dir == FlowDir::Right);
+        let aligns = [
+            (id!(ra_top), "\u{2191}", RowAlignText::Top),
+            (id!(ra_mid), "\u{2195}", RowAlignText::Center),
+            (id!(ra_bottom), "\u{2193}", RowAlignText::Bottom),
+        ];
+        for (child, label, row_align) in aligns {
+            let btn = ra_seg.child(child);
+            btn.set_text(cx, label);
+            set_button_fill(
+                cx,
+                btn.clone(),
+                flow.dir == FlowDir::Right && flow.row_align == row_align,
+            );
+            self.composite_clicks
+                .push((btn.widget_uid().0, flow.with_row_align(row_align).chunk()));
+        }
+        // The gaps: between children, and between wrapped
+        // rows. A Label flows its text but has no spacing,
+        // so the line only shows where there is one to set.
+        let gap_row = col.child(id!(gap_row));
+        gap_row.set_visible(cx, self.row_index("spacing").is_some());
+        let field = gap_row.child(id!(spacing_input));
+        if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+            let v = self
+                .row_value("spacing")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            input.set_value(cx, v);
+        }
+        self.composite_fields
+            .push((field.widget_uid().0, "spacing".into()));
+        let wrap_box = gap_row.child(id!(wrap_box));
+        wrap_box.set_visible(
+            cx,
+            flow.wraps() && self.row_index("wrap_spacing").is_some(),
+        );
+        let field = wrap_box.child(id!(wrap_input));
+        if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+            let v = self
+                .row_value("wrap_spacing")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            input.set_value(cx, v);
+        }
+        self.composite_fields
+            .push((field.widget_uid().0, "wrap_spacing".into()));
+    }
+
+    /// How a Grid aligns its children inside their cells.
+    #[inline(never)]
+    fn draw_cell_align_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        // A Grid aligns each child inside its cell: along
+        // the columns and along the rows, stretch included.
+        item.child(id!(name)).set_text(cx, "cells");
+        let col = item.child(id!(align_col));
+        col.child(id!(space_row)).set_visible(cx, false);
+        for (row_id, seg_id, axis_id, prop, arrow, ids) in [
+            (
+                id!(just_row),
+                id!(just_seg),
+                id!(just_axis),
+                "justify_items",
+                "",
+                [id!(j_stretch), id!(j_start), id!(j_mid), id!(j_end)],
+            ),
+            (
+                id!(cross_row),
+                id!(cross_seg),
+                id!(cross_axis),
+                "align_items",
+                "",
+                [id!(c_stretch), id!(c_start), id!(c_mid), id!(c_end)],
+            ),
+        ] {
+            let row = col.child(row_id);
+            row.child(axis_id).set_text(cx, arrow);
+            let current = self
+                .row_value(prop)
+                .map(|v| v.rsplit('.').next().unwrap_or("").to_string())
+                .unwrap_or_else(|| "Stretch".to_string());
+            let seg = row.child(seg_id);
+            for (child, label, variant) in [
+                (ids[0], "stretch", "Stretch"),
+                (ids[1], "start", "Start"),
+                (ids[2], "centre", "Center"),
+                (ids[3], "end", "End"),
+            ] {
+                let btn = seg.child(child);
+                btn.set_visible(cx, true);
+                btn.set_text(cx, label);
+                set_button_fill(cx, btn.clone(), current == variant);
+                self.composite_clicks
+                    .push((btn.widget_uid().0, format!("{prop}: CellAlign.{variant}")));
+            }
+        }
+    }
+
+    /// How a flow aligns and distributes its children.
+    #[inline(never)]
+    fn draw_flow_align_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "align");
+        let ax = self
+            .row_value("align.x")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let ay = self
+            .row_value("align.y")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        // Which axis is along the flow and which across
+        // follows the direction; the labels carry the arrow.
+        let dir = parse_flow_text(self.row_value("flow").unwrap_or("")).dir;
+        let down = dir == FlowDir::Down;
+        let (main, cross) = if down { (ay, ax) } else { (ax, ay) };
+        let distribute = self
+            .row_value("distribute")
+            .map(|v| v.rsplit('.').next().unwrap_or("").to_string())
+            .unwrap_or_else(|| "Start".to_string());
+        let col = item.child(id!(align_col));
+        col.child(id!(space_row)).set_visible(cx, true);
+        let just_row = col.child(id!(just_row));
+        just_row
+            .child(id!(just_axis))
+            .set_text(cx, if down { "\u{2195}" } else { "\u{2194}" });
+        let seg = just_row.child(id!(just_seg));
+        seg.child(id!(j_stretch)).set_visible(cx, false);
+        for (child, label, value) in [
+            (id!(j_start), "start", 0.0),
+            (id!(j_mid), "centre", 0.5),
+            (id!(j_end), "end", 1.0),
+        ] {
+            let btn = seg.child(child);
+            btn.set_text(cx, label);
+            set_button_fill(
+                cx,
+                btn.clone(),
+                distribute == "Start" && (main - value).abs() < 0.25,
+            );
+            let (x, y) = if down { (ax, value) } else { (value, ay) };
+            self.composite_clicks.push((
+                btn.widget_uid().0,
+                format!(
+                    "align: Align{{x: {} y: {}}} distribute: Distribute.Start",
+                    fmt_f64(x),
+                    fmt_f64(y)
+                ),
+            ));
+        }
+        let seg = col.child(id!(space_row)).child(id!(space_seg));
+        for (child, label, variant) in [
+            (id!(s_between), "between", "SpaceBetween"),
+            (id!(s_around), "around", "SpaceAround"),
+            (id!(s_evenly), "evenly", "SpaceEvenly"),
+        ] {
+            let btn = seg.child(child);
+            btn.set_text(cx, label);
+            set_button_fill(cx, btn.clone(), distribute == variant);
+            self.composite_clicks
+                .push((btn.widget_uid().0, format!("distribute: Distribute.{variant}")));
+        }
+        let cross_row = col.child(id!(cross_row));
+        cross_row
+            .child(id!(cross_axis))
+            .set_text(cx, if down { "\u{2194}" } else { "\u{2195}" });
+        let seg = cross_row.child(id!(cross_seg));
+        seg.child(id!(c_stretch)).set_visible(cx, false);
+        for (child, label, value) in [
+            (id!(c_start), "start", 0.0),
+            (id!(c_mid), "centre", 0.5),
+            (id!(c_end), "end", 1.0),
+        ] {
+            let btn = seg.child(child);
+            btn.set_text(cx, label);
+            set_button_fill(cx, btn.clone(), (cross - value).abs() < 0.25);
+            let (x, y) = if down { (value, ay) } else { (ax, value) };
+            self.composite_clicks.push((
+                btn.widget_uid().0,
+                format!("align: Align{{x: {} y: {}}}", fmt_f64(x), fmt_f64(y)),
+            ));
+        }
+    }
+
+    /// A Grid's tracks, gaps, fill order and named areas.
+    #[inline(never)]
+    fn draw_grid_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "grid");
+        let col = item.child(id!(grid_col));
+        // The tracks, as the CSS they were written in.
+        for (row_id, input_id, prop) in [
+            (id!(cols_row), id!(cols_in), "columns"),
+            (id!(rows_row), id!(rows_in), "rows"),
+        ] {
+            let field = col.child(row_id).child(input_id);
+            if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+                field.set_text(cx, &quoted_list_text(self.row_value(prop).unwrap_or(""), " "));
+            }
+            self.composite_fields.push((field.widget_uid().0, prop.to_string()));
+        }
+        let gaps = col.child(id!(gaps_row));
+        for (child, prop) in
+            [(id!(gap_col), "column_gap"), (id!(gap_row_in), "row_gap")]
+        {
+            let field = gaps.child(child);
+            if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+                let v = self
+                    .row_value(prop)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                input.set_value(cx, v);
+            }
+            self.composite_fields.push((field.widget_uid().0, prop.to_string()));
+        }
+        // Which way the cells without a place are filled in.
+        let auto = self
+            .row_value("auto_flow")
+            .map(|v| v.rsplit('.').next().unwrap_or("").to_string())
+            .unwrap_or_else(|| "Row".to_string());
+        let seg = col.child(id!(fill_row)).child(id!(fill_seg));
+        for (child, label, variant) in [
+            (id!(f_rows), "by row", "Row"),
+            (id!(f_cols), "by column", "Column"),
+        ] {
+            let btn = seg.child(child);
+            btn.set_text(cx, label);
+            set_button_fill(cx, btn.clone(), auto == variant);
+            self.composite_clicks
+                .push((btn.widget_uid().0, format!("auto_flow: AutoFlow.{variant}")));
+        }
+        let field = col.child(id!(areas_row)).child(id!(areas_in));
+        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+            field.set_text(cx, &quoted_list_text(self.row_value("areas").unwrap_or(""), " / "));
+        }
+        self.composite_fields.push((field.widget_uid().0, "areas".to_string()));
+    }
+
+    /// Where the selection sits in its parent Grid.
+    #[inline(never)]
+    fn draw_cell_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "cell");
+        let cell = self.cell_text();
+        let col = item.child(id!(cell_col));
+        for (row_id, child, key, value) in [
+            (id!(place_row), id!(cell_c), "col", cell.col),
+            (id!(place_row), id!(cell_r), "row", cell.row),
+            (id!(span_row), id!(cell_cs), "col_span", cell.col_span),
+            (id!(span_row), id!(cell_rs), "row_span", cell.row_span),
+        ] {
+            let field = col.child(row_id).child(child);
+            if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+                input.set_value(cx, value as f64);
+            }
+            self.composite_fields
+                .push((field.widget_uid().0, format!("cell#{key}")));
+        }
+        let field = col.child(id!(area_row)).child(id!(cell_area));
+        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+            field.set_text(cx, &cell.area);
+        }
+        self.composite_fields
+            .push((field.widget_uid().0, "cell#area".to_string()));
+    }
+
+    /// Flex or grid, the dock ask and the container name.
+    #[inline(never)]
+    fn draw_container_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "layout");
+        let sel = session().lock().unwrap().pinned.clone();
+        let (ty, wanted, dock_wanted) = match sel {
+            Some(sel) => {
+                let reference = self.sel_ref(cx, sel.uid);
+                // Each family lights its own control: a dock
+                // ask must not light `make grid`.
+                let wanted = {
+                    let mut s = session().lock().unwrap();
+                    s.load_converts();
+                    convert_for(&s.converts, &reference, false).map(|c| c.to.clone())
+                };
+                let dock_wanted = self.dock_ask_ref(cx, sel.uid).is_some();
+                (sel.ty, wanted, dock_wanted)
+            }
+            None => (String::new(), None, false),
+        };
+        let is_grid = ty == "Grid";
+        let col = item.child(id!(ctr_col));
+        let mode_row = col.child(id!(mode_row));
+        mode_row
+            .child(id!(mode_label))
+            .set_text(cx, if is_grid { "grid" } else { "flex" });
+        // The ask is a toggle: lit while it stands, and a
+        // second press takes it back.
+        let btn = mode_row.child(id!(convert));
+        btn.set_text(cx, if is_grid { "make flex" } else { "make grid" });
+        set_button_fill(cx, btn.clone(), wanted.is_some());
+        self.convert_uid = btn.widget_uid().0;
+        // A standing dock ask keeps its box even when the
+        // selection no longer qualifies (a stored ask, a
+        // name taken away), and a tab's body shows the ask
+        // that put it in its Dock: the person must be able
+        // to take back what they can see was asked, before
+        // the source is changed or after.
+        let gate = self.sel_dock;
+        let can_tick = gate == DockGate::Can || dock_wanted;
+        let in_dock = gate == DockGate::InDock;
+        let dock_row = col.child(id!(dock_row));
+        dock_row.set_visible(cx, can_tick || in_dock);
+        let check = dock_row.child(id!(dock_check));
+        check.set_visible(cx, can_tick);
+        if let Some(mut check) = check.borrow_mut::<CheckBox>() {
+            check.set_active(cx, dock_wanted, Animate::No);
+        }
+        self.dock_uid = if can_tick { check.widget_uid().0 } else { 0 };
+        let label = dock_row.child(id!(dock_label));
+        label.set_text(cx, if in_dock { "a tab in a dock" } else { "dockable" });
+        // Amber while the ask stands, as a wanted name is: it
+        // is what the person wants, not what the source says.
+        let color: Vec4f = if dock_wanted {
+            vec4(1.0, 0.78, 0.29, 1.0)
+        } else {
+            vec4(0.706, 0.706, 0.706, 1.0)
+        };
+        if let Some(mut label) = label.borrow_mut::<Label>() {
+            label.draw_text.color = color;
+        }
+        let hint = col.child(id!(dock_hint));
+        hint.set_visible(cx, dock_wanted);
+        hint.set_text(
+            cx,
+            match (dock_wanted, in_dock) {
+                (true, true) => "done \u{00b7} untick to clear the ask",
+                (true, false) => "asked \u{00b7} the AI wraps it in a Dock",
+                (false, _) => "",
+            },
+        );
+        let field = col.child(id!(name_row)).child(id!(ctr_name));
+        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
+            let text = self
+                .row_value("container_id")
+                .map(|v| v.trim_start_matches('@'))
+                .filter(|v| *v != "-")
+                .unwrap_or("");
+            field.set_text(cx, text);
+        }
+        self.composite_fields
+            .push((field.widget_uid().0, "container_id".to_string()));
+    }
+
+    /// The selection's position out of the flow.
+    #[inline(never)]
+    fn draw_absolute_row(&mut self, cx: &mut Cx2d, item: &WidgetRef) {
+        item.child(id!(name)).set_text(cx, "position");
+        let pos = self.row_value("abs_pos").and_then(parse_vec2_text);
+        let col = item.child(id!(abs_col));
+        let check = col.child(id!(abs_check));
+        if let Some(mut check) = check.borrow_mut::<CheckBox>() {
+            check.set_active(cx, pos.is_some(), Animate::No);
+        }
+        self.abs_uid = check.widget_uid().0;
+        let xy = col.child(id!(abs_xy));
+        xy.set_visible(cx, pos.is_some());
+        if let Some((x, y)) = pos {
+            for (child, key, value) in
+                [(id!(abs_x), "x", x), (id!(abs_y), "y", y)]
+            {
+                let field = xy.child(child);
+                if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+                    input.set_value(cx, value);
+                }
+                self.composite_fields
+                    .push((field.widget_uid().0, format!("abs_pos#{key}")));
+            }
+        }
+    }
+
+    /// The component fields of a structured value.
+    #[inline(never)]
+    fn draw_struct_fields(&mut self, cx: &mut Cx2d, item: &WidgetRef, index: usize, sk: StructKind) {
+        match sk {
+            StructKind::Vec2 | StructKind::Vec3 | StructKind::Vec4 => {
+                let n = match sk {
+                    StructKind::Vec2 => 2,
+                    StructKind::Vec3 => 3,
+                    _ => 4,
+                };
+                for (c, cid) in [id!(vx), id!(vy), id!(vz), id!(vw)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let f = item.child(cid);
+                    if c == 2 {
+                        item.child(id!(vz_wrap)).set_visible(cx, c < n);
+                    } else if c == 3 {
+                        item.child(id!(vw_wrap)).set_visible(cx, c < n);
                     }
-                    VisKind::Container => {
-                        item.child(live_id!(name)).set_text(cx, "layout");
-                        let sel = session().lock().unwrap().pinned.clone();
-                        let (ty, wanted, dock_wanted) = match sel {
-                            Some(sel) => {
-                                let reference = self.sel_ref(cx, sel.uid);
-                                // Each family lights its own control: a dock
-                                // ask must not light `make grid`.
-                                let wanted = {
-                                    let mut s = session().lock().unwrap();
-                                    s.load_converts();
-                                    convert_for(&s.converts, &reference, false).map(|c| c.to.clone())
-                                };
-                                let dock_wanted = self.dock_ask_ref(cx, sel.uid).is_some();
-                                (sel.ty, wanted, dock_wanted)
-                            }
-                            None => (String::new(), None, false),
-                        };
-                        let is_grid = ty == "Grid";
-                        let col = item.child(live_id!(ctr_col));
-                        let mode_row = col.child(live_id!(mode_row));
-                        mode_row
-                            .child(live_id!(mode_label))
-                            .set_text(cx, if is_grid { "grid" } else { "flex" });
-                        // The ask is a toggle: lit while it stands, and a
-                        // second press takes it back.
-                        let btn = mode_row.child(live_id!(convert));
-                        btn.set_text(cx, if is_grid { "make flex" } else { "make grid" });
-                        set_button_fill(cx, btn.clone(), wanted.is_some());
-                        self.convert_uid = btn.widget_uid().0;
-                        // A standing dock ask keeps its box even when the
-                        // selection no longer qualifies (a stored ask, a
-                        // name taken away), and a tab's body shows the ask
-                        // that put it in its Dock: the person must be able
-                        // to take back what they can see was asked, before
-                        // the source is changed or after.
-                        let gate = self.sel_dock;
-                        let can_tick = gate == DockGate::Can || dock_wanted;
-                        let in_dock = gate == DockGate::InDock;
-                        let dock_row = col.child(live_id!(dock_row));
-                        dock_row.set_visible(cx, can_tick || in_dock);
-                        let check = dock_row.child(live_id!(dock_check));
-                        check.set_visible(cx, can_tick);
-                        if let Some(mut check) = check.borrow_mut::<CheckBox>() {
-                            check.set_active(cx, dock_wanted, Animate::No);
-                        }
-                        self.dock_uid = if can_tick { check.widget_uid().0 } else { 0 };
-                        let label = dock_row.child(live_id!(dock_label));
-                        label.set_text(cx, if in_dock { "a tab in a dock" } else { "dockable" });
-                        // Amber while the ask stands, as a wanted name is: it
-                        // is what the person wants, not what the source says.
-                        let color: Vec4f = if dock_wanted {
-                            vec4(1.0, 0.78, 0.29, 1.0)
-                        } else {
-                            vec4(0.706, 0.706, 0.706, 1.0)
-                        };
-                        if let Some(mut label) = label.borrow_mut::<Label>() {
-                            label.draw_text.color = color;
-                        }
-                        let hint = col.child(live_id!(dock_hint));
-                        hint.set_visible(cx, dock_wanted);
-                        hint.set_text(
-                            cx,
-                            match (dock_wanted, in_dock) {
-                                (true, true) => "done \u{00b7} untick to clear the ask",
-                                (true, false) => "asked \u{00b7} the AI wraps it in a Dock",
-                                (false, _) => "",
-                            },
-                        );
-                        let field = col.child(live_id!(name_row)).child(live_id!(ctr_name));
-                        if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
-                            let text = self
-                                .row_value("container_id")
-                                .map(|v| v.trim_start_matches('@'))
-                                .filter(|v| *v != "-")
-                                .unwrap_or("");
-                            field.set_text(cx, text);
-                        }
-                        self.composite_fields
-                            .push((field.widget_uid().0, "container_id".to_string()));
-                    }
-                    VisKind::Absolute => {
-                        item.child(live_id!(name)).set_text(cx, "position");
-                        let pos = self.row_value("abs_pos").and_then(parse_vec2_text);
-                        let col = item.child(live_id!(abs_col));
-                        let check = col.child(live_id!(abs_check));
-                        if let Some(mut check) = check.borrow_mut::<CheckBox>() {
-                            check.set_active(cx, pos.is_some(), Animate::No);
-                        }
-                        self.abs_uid = check.widget_uid().0;
-                        let xy = col.child(live_id!(abs_xy));
-                        xy.set_visible(cx, pos.is_some());
-                        if let Some((x, y)) = pos {
-                            for (child, key, value) in
-                                [(live_id!(abs_x), "x", x), (live_id!(abs_y), "y", y)]
-                            {
-                                let field = xy.child(child);
-                                if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                                    input.set_value(cx, value);
-                                }
-                                self.composite_fields
-                                    .push((field.widget_uid().0, format!("abs_pos#{key}")));
-                            }
-                        }
-                    }
-                    VisKind::Prop(index) | VisKind::Tweakable(index) => {
-                        let as_tweakable = matches!(entry, VisKind::Tweakable(_));
-                        let name = item.child(live_id!(name));
-                        name.set_text(cx, &self.rows[index].prop);
-                        let _ = &name;
-                        // The changed-indicator: a resettable row's label
-                        // reads brighter (double-click it to reset).
-                        // Cascade rows: the level header takes its level's
-                        // color (the same palette the origin dots use).
-                        let cascade_level = if self.rows[index].section == SectionKind::Cascade {
-                            let prop = &self.rows[index].prop;
-                            prop.strip_prefix('L')
-                                .and_then(|rest| rest.split(' ').next())
-                                .and_then(|n| n.parse::<usize>().ok())
-                        } else {
-                            None
-                        };
-                        if let Some(mut label) = name.borrow_mut::<Label>() {
-                            label.draw_text.color = if let Some(level) = cascade_level {
-                                Self::level_color(level)
-                            } else if self.rows[index].changed {
-                                vec4(1.0, 0.78, 0.42, 1.0)
-                            } else if self.row_docs.contains_key(&self.rows[index].prop) {
-                                // annotated: the author meant this one to be tweaked
-                                vec4(0.86, 0.80, 0.58, 1.0)
-                            } else if self.rows[index].set {
-                                // set at the instance level
-                                vec4(0.72, 0.72, 0.72, 1.0)
-                            } else {
-                                // inherited from a prototype level
-                                vec4(0.48, 0.48, 0.48, 1.0)
-                            };
-                        }
-                        // The origin dot: colored by the closest proto
-                        // level that sets this prop; click opens the
-                        // cascade scrolled to that level.
-                        let origin = item.child(live_id!(origin));
-                        if !origin.is_empty() {
-                            let first = self.rows[index]
-                                .prop
-                                .split('.')
-                                .next()
-                                .unwrap_or("")
-                                .to_string();
-                            match self.origin_levels.get(&first) {
-                                Some(&level) => {
-                                    origin.set_text(cx, "\u{25cf}");
-                                    if let Some(mut label) = origin.borrow_mut::<Label>() {
-                                        label.draw_text.color = Self::level_color(level);
-                                    }
-                                }
-                                None => origin.set_text(cx, ""),
-                            }
-                        }
-                        let sk = self.rows[index].struct_kind;
-                        if sk != StructKind::None {
-                            match sk {
-                                StructKind::Vec2 | StructKind::Vec3 | StructKind::Vec4 => {
-                                    let n = match sk {
-                                        StructKind::Vec2 => 2,
-                                        StructKind::Vec3 => 3,
-                                        _ => 4,
-                                    };
-                                    for (c, cid) in [live_id!(vx), live_id!(vy), live_id!(vz), live_id!(vw)]
-                                        .into_iter()
-                                        .enumerate()
-                                    {
-                                        let f = item.child(cid);
-                                        if c == 2 {
-                                            item.child(live_id!(vz_wrap)).set_visible(cx, c < n);
-                                        } else if c == 3 {
-                                            item.child(live_id!(vw_wrap)).set_visible(cx, c < n);
-                                        }
-                                        if c < n {
-                                            self.rows[index].comp_uids.push(f.widget_uid().0);
-                                            let v = self.rows[index].comp_vals.get(c).copied().unwrap_or(0.0);
-                                            let input_opt = f.borrow_mut::<FabValueInput>();
-                                            if let Some(mut input) = input_opt {
-                                                input.set_value(cx, v);
-                                            }
-                                        }
-                                    }
-                                }
-                                StructKind::Inset => {
-                                    for (c, cid) in [live_id!(il), live_id!(it), live_id!(ir), live_id!(ib)]
-                                        .into_iter()
-                                        .enumerate()
-                                    {
-                                        let f = item.child(cid);
-                                        self.rows[index].comp_uids.push(f.widget_uid().0);
-                                        let v = self.rows[index].comp_vals.get(c).copied().unwrap_or(0.0);
-                                        let input_opt = f.borrow_mut::<FabValueInput>();
-                                        if let Some(mut input) = input_opt {
-                                            input.set_value(cx, v);
-                                        }
-                                    }
-                                }
-                                StructKind::Metrics => {
-                                    for (c, cid) in [live_id!(m0), live_id!(m1), live_id!(m2)]
-                                        .into_iter()
-                                        .enumerate()
-                                    {
-                                        let f = item.child(cid);
-                                        self.rows[index].comp_uids.push(f.widget_uid().0);
-                                        let v = self.rows[index].comp_vals.get(c).copied().unwrap_or(0.0);
-                                        let input_opt = f.borrow_mut::<FabValueInput>();
-                                        if let Some(mut input) = input_opt {
-                                            input.set_value(cx, v);
-                                        }
-                                    }
-                                }
-                                StructKind::NoEditor | StructKind::None => {}
-                            }
-                        } else {
-                        let field = item.child(live_id!(value));
-                        if as_tweakable {
-                            self.rows[index].alt_uids.push((field.widget_uid().0, false));
-                        } else {
-                            self.rows[index].field_uid = field.widget_uid().0;
-                        }
-                        match self.rows[index].kind {
-                            RowKind::Num => {
-                                if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
-                                    // The annotation channel drives the
-                                    // scrubber: `/**name 0..24 step 0.5*/`
-                                    // becomes bounds + granularity.
-                                    if let Some(doc) = self.row_docs.get(&self.rows[index].prop)
-                                    {
-                                        let hint = parse_doc_hint(doc);
-                                        input.set_hint(hint.min(), hint.max(), hint.step());
-                                    }
-                                    if let Ok(v) = self.rows[index].value.parse::<f64>() {
-                                        input.set_value(cx, v);
-                                    }
-                                }
-                            }
-                            RowKind::Bool => {
-                                if let Some(mut check) = field.borrow_mut::<CheckBox>() {
-                                    check.set_active(
-                                        cx,
-                                        self.rows[index].value == "true",
-                                        Animate::No,
-                                    );
-                                }
-                            }
-                            RowKind::Text => {
-                                let editing = self
-                                    .text_edit_origin
-                                    .as_ref()
-                                    .is_some_and(|(row, _)| *row == index);
-                                if !editing
-                                    && (!existed
-                                        || field.area() == Area::Empty
-                                        || !cx.has_key_focus(field.area()))
-                                {
-                                    field.set_text(cx, &self.rows[index].value);
-                                }
-                            }
-                            RowKind::Info => {
-                                field.set_text(cx, &self.rows[index].value);
-                            }
-                            RowKind::Color => {
-                                if field.area() == Area::Empty
-                                    || !cx.has_key_focus(field.area())
-                                {
-                                    field.set_text(cx, &self.rows[index].value);
-                                }
-                                let swatch = item.child(live_id!(swatch));
-                                if as_tweakable {
-                                    self.rows[index].alt_uids.push((swatch.widget_uid().0, true));
-                                } else {
-                                    self.rows[index].swatch_uid = swatch.widget_uid().0;
-                                }
-                                let rgba = parse_hex(&self.rows[index].value);
-                                // Theme mapping: a value that IS a theme
-                                // colour names it, and one click makes the
-                                // property say `theme.color_x` in splash.
-                                // (a theme row IS its colour: no chip there)
-                                let matched = if self.panel_tab == PanelTab::Theme {
-                                    None
-                                } else {
-                                    rgba.and_then(|(c, _)| {
-                                        let packed = packed_of(c);
-                                        self.theme_colors.iter().find(|(_, tc, _)| *tc == packed).map(|(n, _, _)| n.clone())
-                                    })
-                                };
-                                let wrap = item.child(live_id!(tname_wrap));
-                                wrap.set_visible(cx, matched.is_some());
-                                if let Some(name) = &matched {
-                                    let btn = wrap.child(live_id!(tname));
-                                    btn.set_text(cx, &format!("\u{2248} theme.{name}"));
-                                    self.rows[index].theme_uid = btn.widget_uid().0;
-                                }
-                                self.rows[index].theme_match = matched;
-                                {
-                                    if let Some(mut pick) =
-                                        swatch.borrow_mut::<FabColorPick>()
-                                    {
-                                        if !pick.is_open() {
-                                            if let Some((rgba, _)) = rgba {
-                                                pick.set_rgba(cx, rgba);
-                                            }
-                                        } else {
-                                            let rect = pick.popover_rect();
-                                            if rect.size.x > 0.0 {
-                                                self.open_popup = Some(rect);
-                                                session().lock().unwrap().popup = Some(rect);
-                                            }
-                                        }
-                                    }
-                                }
-                                drop(swatch);
-                            }
-                        }
+                    if c < n {
+                        self.rows[index].comp_uids.push(f.widget_uid().0);
+                        let v = self.rows[index].comp_vals.get(c).copied().unwrap_or(0.0);
+                        let input_opt = f.borrow_mut::<FabValueInput>();
+                        if let Some(mut input) = input_opt {
+                            input.set_value(cx, v);
                         }
                     }
                 }
-                // A search hit reads in blue and the one the walk is on
-                // brighter; a composite's label goes back to dim otherwise,
-                // since its item is reused and keeps what it was given.
-                if let Some(mut label) = item.child(live_id!(name)).borrow_mut::<Label>() {
-                    if current_hit == Some(entry_id) {
-                        label.draw_text.color = vec4(0.62, 0.82, 1.0, 1.0);
-                    } else if hits.contains(&entry_id) {
-                        label.draw_text.color = vec4(0.38, 0.62, 0.92, 1.0);
-                    } else if matches!(
-                        entry,
-                        VisKind::Size
-                            | VisKind::Measured
-                            | VisKind::BoxInset(_)
-                            | VisKind::FlowSpacing
-                            | VisKind::AlignGrid
-                            | VisKind::Container
-                            | VisKind::Absolute
-                            | VisKind::GridTracks
-                            | VisKind::Cell
-                    ) {
-                        label.draw_text.color = vec4(0.604, 0.604, 0.604, 1.0);
+            }
+            StructKind::Inset => {
+                for (c, cid) in [id!(il), id!(it), id!(ir), id!(ib)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let f = item.child(cid);
+                    self.rows[index].comp_uids.push(f.widget_uid().0);
+                    let v = self.rows[index].comp_vals.get(c).copied().unwrap_or(0.0);
+                    let input_opt = f.borrow_mut::<FabValueInput>();
+                    if let Some(mut input) = input_opt {
+                        input.set_value(cx, v);
                     }
                 }
-                item.draw_all(cx, &mut Scope::empty());
-                // The colour popover's rect is known once it has drawn:
-                // input priority for the popup, and /tweak/state's `popup`.
-                if let Some(pick) = item.child(live_id!(swatch)).borrow::<FabColorPick>() {
+            }
+            StructKind::Metrics => {
+                for (c, cid) in [id!(m0), id!(m1), id!(m2)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let f = item.child(cid);
+                    self.rows[index].comp_uids.push(f.widget_uid().0);
+                    let v = self.rows[index].comp_vals.get(c).copied().unwrap_or(0.0);
+                    let input_opt = f.borrow_mut::<FabValueInput>();
+                    if let Some(mut input) = input_opt {
+                        input.set_value(cx, v);
+                    }
+                }
+            }
+            StructKind::NoEditor | StructKind::None => {}
+        }
+    }
+
+    /// A colour row's hex box, swatch and theme match.
+    #[inline(never)]
+    fn draw_color_field(&mut self, cx: &mut Cx2d, item: &WidgetRef, field: &WidgetRef, index: usize, as_tweakable: bool) {
+        if field.area() == Area::Empty
+            || !cx.has_key_focus(field.area())
+        {
+            field.set_text(cx, &self.rows[index].value);
+        }
+        let swatch = item.child(id!(swatch));
+        if as_tweakable {
+            self.rows[index].alt_uids.push((swatch.widget_uid().0, true));
+        } else {
+            self.rows[index].swatch_uid = swatch.widget_uid().0;
+        }
+        let rgba = parse_hex(&self.rows[index].value);
+        // Theme mapping: a value that IS a theme
+        // colour names it, and one click makes the
+        // property say `theme.color_x` in splash.
+        // (a theme row IS its colour: no chip there)
+        let matched = if self.panel_tab == PanelTab::Theme {
+            None
+        } else {
+            rgba.and_then(|(c, _)| {
+                let packed = packed_of(c);
+                self.theme_colors.iter().find(|(_, tc, _)| *tc == packed).map(|(n, _, _)| n.clone())
+            })
+        };
+        let wrap = item.child(id!(tname_wrap));
+        wrap.set_visible(cx, matched.is_some());
+        if let Some(name) = &matched {
+            let btn = wrap.child(id!(tname));
+            btn.set_text(cx, &format!("\u{2248} theme.{name}"));
+            self.rows[index].theme_uid = btn.widget_uid().0;
+        }
+        self.rows[index].theme_match = matched;
+        {
+            if let Some(mut pick) =
+                swatch.borrow_mut::<FabColorPick>()
+            {
+                if !pick.is_open() {
+                    if let Some((rgba, _)) = rgba {
+                        pick.set_rgba(cx, rgba);
+                    }
+                } else {
                     let rect = pick.popover_rect();
                     if rect.size.x > 0.0 {
                         self.open_popup = Some(rect);
                         session().lock().unwrap().popup = Some(rect);
                     }
                 }
-                visible_rects.push(VisRow {
-                    kind: entry,
-                    item: item.clone(),
-                });
             }
         }
-        self.draw_tree_drop_indicator(cx, &sidebar);
-        self.visible = visible_rects;
+        drop(swatch);
+    }
+
+    /// The editor of a plain value.
+    #[inline(never)]
+    fn draw_value_field(&mut self, cx: &mut Cx2d, item: &WidgetRef, index: usize, as_tweakable: bool, existed: bool) {
+        let field = item.child(id!(value));
+        if as_tweakable {
+            self.rows[index].alt_uids.push((field.widget_uid().0, false));
+        } else {
+            self.rows[index].field_uid = field.widget_uid().0;
+        }
+        match self.rows[index].kind {
+            RowKind::Num => {
+                if let Some(mut input) = field.borrow_mut::<FabValueInput>() {
+                    // The annotation channel drives the
+                    // scrubber: `/**name 0..24 step 0.5*/`
+                    // becomes bounds + granularity.
+                    if let Some(doc) = self.row_docs.get(&self.rows[index].prop)
+                    {
+                        let hint = parse_doc_hint(doc);
+                        input.set_hint(hint.min(), hint.max(), hint.step());
+                    }
+                    if let Ok(v) = self.rows[index].value.parse::<f64>() {
+                        input.set_value(cx, v);
+                    }
+                }
+            }
+            RowKind::Bool => {
+                if let Some(mut check) = field.borrow_mut::<CheckBox>() {
+                    check.set_active(
+                        cx,
+                        self.rows[index].value == "true",
+                        Animate::No,
+                    );
+                }
+            }
+            RowKind::Text => {
+                let editing = self
+                    .text_edit_origin
+                    .as_ref()
+                    .is_some_and(|(row, _)| *row == index);
+                if !editing
+                    && (!existed
+                        || field.area() == Area::Empty
+                        || !cx.has_key_focus(field.area()))
+                {
+                    field.set_text(cx, &self.rows[index].value);
+                }
+            }
+            RowKind::Info => {
+                field.set_text(cx, &self.rows[index].value);
+            }
+            RowKind::Color => {
+                self.draw_color_field(cx, item, &field, index, as_tweakable);
+            }
+        }
+    }
+
+    /// One property: its label, its origin dot and its editor.
+    #[inline(never)]
+    fn draw_prop_row(&mut self, cx: &mut Cx2d, item: &WidgetRef, index: usize, as_tweakable: bool, existed: bool) {
+        let name = item.child(id!(name));
+        name.set_text(cx, &self.rows[index].prop);
+        // The changed-indicator: a resettable row's label
+        // reads brighter (double-click it to reset).
+        // Cascade rows: the level header takes its level's
+        // color (the same palette the origin dots use).
+        let cascade_level = if self.rows[index].section == SectionKind::Cascade {
+            let prop = &self.rows[index].prop;
+            prop.strip_prefix('L')
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|n| n.parse::<usize>().ok())
+        } else {
+            None
+        };
+        if let Some(mut label) = name.borrow_mut::<Label>() {
+            label.draw_text.color = if let Some(level) = cascade_level {
+                Self::level_color(level)
+            } else if self.rows[index].changed {
+                vec4(1.0, 0.78, 0.42, 1.0)
+            } else if self.row_docs.contains_key(&self.rows[index].prop) {
+                // annotated: the author meant this one to be tweaked
+                vec4(0.86, 0.80, 0.58, 1.0)
+            } else if self.rows[index].set {
+                // set at the instance level
+                vec4(0.72, 0.72, 0.72, 1.0)
+            } else {
+                // inherited from a prototype level
+                vec4(0.48, 0.48, 0.48, 1.0)
+            };
+        }
+        // The origin dot: colored by the closest proto
+        // level that sets this prop; click opens the
+        // cascade scrolled to that level.
+        let origin = item.child(id!(origin));
+        if !origin.is_empty() {
+            let first = self.rows[index]
+                .prop
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            match self.origin_levels.get(&first) {
+                Some(&level) => {
+                    origin.set_text(cx, "\u{25cf}");
+                    if let Some(mut label) = origin.borrow_mut::<Label>() {
+                        label.draw_text.color = Self::level_color(level);
+                    }
+                }
+                None => origin.set_text(cx, ""),
+            }
+        }
+        let sk = self.rows[index].struct_kind;
+        if sk != StructKind::None {
+            self.draw_struct_fields(cx, item, index, sk);
+        } else {
+            self.draw_value_field(cx, item, index, as_tweakable, existed);
+        }
+    }
+
+    /// The list template a row is drawn from.
+    #[inline(never)]
+    fn row_template(&self, entry: VisKind) -> LiveId {
+        match entry {
+            VisKind::Section(..) => id!(SectionRow),
+            VisKind::More(..) => id!(MoreRow),
+            VisKind::Material(_) => id!(MaterialRow),
+            VisKind::Size => id!(SizeRow),
+            VisKind::Measured => id!(MeasuredRow),
+            VisKind::Identity => id!(IdentityRow),
+            VisKind::BoxInset(_) => id!(BoxRow),
+            VisKind::FlowSpacing => id!(FlowRow),
+            VisKind::AlignGrid => id!(AlignRow),
+            VisKind::Group(_) => id!(GroupRow),
+            VisKind::Container => id!(ContainerRow),
+            VisKind::Absolute => id!(AbsRow),
+            VisKind::GridTracks => id!(GridRow),
+            VisKind::Cell => id!(CellRow),
+            VisKind::TweakHeader(..) | VisKind::InputsHeader(_) => id!(SectionRow),
+            VisKind::CascadeLevel(_) => id!(CascadeRow),
+            VisKind::Prop(index) | VisKind::Tweakable(index) => match self.rows[index].struct_kind {
+                StructKind::Vec2 | StructKind::Vec3 | StructKind::Vec4 => id!(VecRow),
+                StructKind::Inset => id!(InsetRow),
+                StructKind::Metrics => id!(MetricsRow),
+                StructKind::NoEditor => id!(NoEditorRow),
+                StructKind::None => match self.rows[index].kind {
+                    RowKind::Num => id!(NumRow),
+                    RowKind::Bool => id!(BoolRow),
+                    RowKind::Color => id!(ColorRow),
+                    RowKind::Text => id!(TextRow),
+                    RowKind::Info => id!(InfoRow),
+                },
+            },
+        }
+    }
+
+    /// Fills a property list; the Shader tab's has rows of its own.
+    #[inline(never)]
+    fn draw_property_list(&mut self, cx: &mut Cx2d, step_widget: &WidgetRef, shader_entries: &[VisKind], entries_all: &[VisKind], visible_rects: &mut Vec<VisRow>) {
+        let in_shader_tab = step_widget.widget_uid().0 == self.shader_list_uid;
+        let list_viewport = self.props_viewport;
+        let Some(mut list) = step_widget.borrow_mut::<PortalList>() else {
+            return;
+        };
+        let entries = if in_shader_tab { shader_entries } else { entries_all };
+        let hits = if self.search_mode && !in_shader_tab {
+            self.search_hits(entries)
+        } else {
+            Vec::new()
+        };
+        let current_hit = (!hits.is_empty()).then(|| hits[self.search_hit % hits.len()]);
+        list.set_item_range(cx, 0, entries.len());
+        // A row can draw twice (TWEAKABLES + its home section); every
+        // draw registers its fields, so the sets start empty per frame.
+        for row in &mut self.rows {
+            row.comp_uids.clear();
+            row.alt_uids.clear();
+        }
+        while let Some(entry_id) = list.next_visible_item(cx) {
+            if entry_id >= entries.len() {
+                continue;
+            }
+            let entry = entries[entry_id];
+            let template = self.row_template(entry);
+            let (item, existed) = list.item_with_existed(cx, entry_id, template);
+            if item.is_empty() {
+                continue;
+            }
+            match entry {
+                VisKind::Section(section, count, open) => {
+                    self.draw_section_row(cx, &item, section, count, open);
+                }
+                VisKind::More(_, count) => {
+                    item.child(id!(title)).set_text(cx, &format!("+ show all ({count})"));
+                    item.child(id!(count)).set_text(cx, "");
+                }
+                VisKind::TweakHeader(count, open) => {
+                    item.child(id!(title)).set_text(cx, "Shader constants");
+                    item.child(id!(count))
+                        .set_text(cx, &format!("{count}{}", if open { "" } else { "  +" }));
+                }
+                VisKind::InputsHeader(count) => {
+                    item.child(id!(title)).set_text(cx, "Inputs");
+                    item.child(id!(count)).set_text(cx, &format!("{count}"));
+                }
+                VisKind::CascadeLevel(level) => {
+                    self.draw_cascade_row(cx, &item, level);
+                }
+                VisKind::Material(mi) => {
+                    self.draw_material_row(cx, &item, mi, list_viewport);
+                }
+                VisKind::Identity => {
+                    self.draw_identity_row(cx, &item);
+                }
+                VisKind::Measured => {
+                    self.draw_measured_row(cx, &item);
+                }
+                VisKind::Size => {
+                    self.draw_size_row(cx, &item);
+                }
+                VisKind::BoxInset(kind) => {
+                    self.draw_box_row(cx, &item, kind);
+                }
+                VisKind::FlowSpacing => {
+                    self.draw_flow_row(cx, &item);
+                }
+                VisKind::AlignGrid => if self.sel_is_grid {
+                    self.draw_cell_align_row(cx, &item);
+                } else {
+                    self.draw_flow_align_row(cx, &item);
+                }
+                VisKind::GridTracks => {
+                    self.draw_grid_row(cx, &item);
+                }
+                VisKind::Cell => {
+                    self.draw_cell_row(cx, &item);
+                }
+                VisKind::Group(kind) => {
+                    item.child(id!(title)).set_text(
+                        cx,
+                        match kind {
+                            GroupKind::Item => "in its parent",
+                            GroupKind::Container => "its children",
+                        },
+                    );
+                }
+                VisKind::Container => {
+                    self.draw_container_row(cx, &item);
+                }
+                VisKind::Absolute => {
+                    self.draw_absolute_row(cx, &item);
+                }
+                VisKind::Prop(index) | VisKind::Tweakable(index) => {
+                    let as_tweakable = matches!(entry, VisKind::Tweakable(_));
+                    self.draw_prop_row(cx, &item, index, as_tweakable, existed);
+                }
+            }
+            // A search hit reads in blue and the one the walk is on
+            // brighter; a composite's label goes back to dim otherwise,
+            // since its item is reused and keeps what it was given.
+            if let Some(mut label) = item.child(id!(name)).borrow_mut::<Label>() {
+                if current_hit == Some(entry_id) {
+                    label.draw_text.color = vec4(0.62, 0.82, 1.0, 1.0);
+                } else if hits.contains(&entry_id) {
+                    label.draw_text.color = vec4(0.38, 0.62, 0.92, 1.0);
+                } else if matches!(
+                    entry,
+                    VisKind::Size
+                        | VisKind::Measured
+                        | VisKind::BoxInset(_)
+                        | VisKind::FlowSpacing
+                        | VisKind::AlignGrid
+                        | VisKind::Container
+                        | VisKind::Absolute
+                        | VisKind::GridTracks
+                        | VisKind::Cell
+                ) {
+                    label.draw_text.color = vec4(0.604, 0.604, 0.604, 1.0);
+                }
+            }
+            item.draw_all(cx, &mut Scope::empty());
+            // The colour popover's rect is known once it has drawn:
+            // input priority for the popup, and /tweak/state's `popup`.
+            if let Some(pick) = item.child(id!(swatch)).borrow::<FabColorPick>() {
+                let rect = pick.popover_rect();
+                if rect.size.x > 0.0 {
+                    self.open_popup = Some(rect);
+                    session().lock().unwrap().popup = Some(rect);
+                }
+            }
+            visible_rects.push(VisRow {
+                kind: entry,
+                item: item.clone(),
+            });
+        }
     }
 
     /// Apply one sidebar-originated chunk to the selection (same path the
@@ -15596,7 +15873,7 @@ impl Tweaker {
     /// fn edit shows in all of them at once — they mirror the live call.
     fn refresh_state_swatches(&mut self, cx: &mut Cx, col: &WidgetRef) {
         let layer = self.vibe_layer.clone().unwrap_or_else(|| "draw_bg".to_string());
-        let row = col.child(live_id!(states_row));
+        let row = col.child(id!(states_row));
         let widget = cx.widget_tree().widget(WidgetUid(self.rows_uid));
         if widget.is_empty() {
             row.set_visible(cx, false);
@@ -15616,7 +15893,7 @@ impl Tweaker {
         }
         row.set_visible(cx, !self.state_tracks.is_empty());
         let primary = self.materials.first().is_some_and(|m| *m == layer);
-        let slots = [live_id!(st0), live_id!(st1), live_id!(st2), live_id!(st3), live_id!(st4), live_id!(st5)];
+        let slots = [id!(st0), id!(st1), id!(st2), id!(st3), id!(st4), id!(st5)];
         for (i, slot) in slots.into_iter().enumerate() {
             let item = row.child(slot);
             match self.state_tracks.get(i) {
@@ -15635,8 +15912,8 @@ impl Tweaker {
                             label.push_str(first);
                         }
                     }
-                    item.child(live_id!(lbl)).set_text(cx, &label);
-                    if let Some(mut sw) = item.child(live_id!(sw)).borrow_mut::<TweakMaterialSwatch>() {
+                    item.child(id!(lbl)).set_text(cx, &label);
+                    if let Some(mut sw) = item.child(id!(sw)).borrow_mut::<TweakMaterialSwatch>() {
                         sw.clip = self.swatch_clip;
                         sw.mirror_uid = self.rows_uid;
                         sw.mirror_primary = primary;
@@ -15649,7 +15926,7 @@ impl Tweaker {
                 None => item.set_visible(cx, false),
             }
         }
-        let pause = row.child(live_id!(states_pause));
+        let pause = row.child(id!(states_pause));
         self.states_pause_uid = pause.widget_uid().0;
         pause.set_text(cx, if self.states_paused { "play" } else { "pause" });
         if !self.state_tracks.is_empty() {
@@ -15663,15 +15940,15 @@ impl Tweaker {
             return;
         }
         let Some(sidebar) = self.sidebar.clone() else { return };
-        let col = sidebar.child(live_id!(shader_col));
+        let col = sidebar.child(id!(shader_col));
         if !col.visible() {
             return;
         }
         let lock = session().lock().unwrap().states_lock;
         let paused = self.states_paused || self.states_hover;
         let t = cx.seconds_since_app_start() - self.states_t0;
-        let row = col.child(live_id!(states_row));
-        let slots = [live_id!(st0), live_id!(st1), live_id!(st2), live_id!(st3), live_id!(st4), live_id!(st5)];
+        let row = col.child(id!(states_row));
+        let slots = [id!(st0), id!(st1), id!(st2), id!(st3), id!(st4), id!(st5)];
         let mut moved = false;
         for (i, slot) in slots.into_iter().enumerate() {
             let Some(track) = self.state_tracks.get(i) else { break };
@@ -15680,7 +15957,7 @@ impl Tweaker {
                 None if paused => continue,
                 None => track_mix(track, t),
             };
-            if let Some(mut sw) = row.child(slot).child(live_id!(sw)).borrow_mut::<TweakMaterialSwatch>() {
+            if let Some(mut sw) = row.child(slot).child(id!(sw)).borrow_mut::<TweakMaterialSwatch>() {
                 if (sw.mix - mix).abs() > 1.0e-4 {
                     sw.mix = mix;
                     moved = true;
@@ -15792,7 +16069,7 @@ impl Tweaker {
             return;
         }
         let Some(sidebar) = self.sidebar.as_ref() else { return };
-        let row = sidebar.child(live_id!(shader_col)).child(live_id!(states_row));
+        let row = sidebar.child(id!(shader_col)).child(id!(states_row));
         let rect = row.area().clipped_rect(cx);
         let over = rect.size.x > 0.0 && rect.contains(abs) && tweak_is_on();
         if over != self.states_hover {
@@ -15807,22 +16084,22 @@ impl Tweaker {
     /// the pointer rests on it.
     fn doc_tip_hover(&mut self, cx: &mut Cx, abs: Vec2d) {
         let Some(sidebar) = self.sidebar.as_ref() else { return };
-        let col = sidebar.child(live_id!(shader_col));
+        let col = sidebar.child(id!(shader_col));
         let over = if self.shader_doc_full.is_empty() || !tweak_is_on() {
             false
         } else {
             // A label's area is its first glyph: the union is the line.
-            let rect = col.child(live_id!(shader_doc)).area().clipped_rect_union(cx);
+            let rect = col.child(id!(shader_doc)).area().clipped_rect_union(cx);
             rect.size.x > 0.0 && rect.contains(abs)
         };
         if over == self.doc_tip_shown {
             return;
         }
         self.doc_tip_shown = over;
-        let tip = col.child(live_id!(doc_tip));
+        let tip = col.child(id!(doc_tip));
         let Some(mut tip) = tip.borrow_mut::<Tooltip>() else { return };
         if over {
-            let rect = col.child(live_id!(shader_doc)).area().clipped_rect_union(cx);
+            let rect = col.child(id!(shader_doc)).area().clipped_rect_union(cx);
             let pos = dvec2(rect.pos.x, rect.pos.y + rect.size.y + 2.0);
             tip.show_with_options(cx, pos, &self.shader_doc_full);
         } else {
@@ -15852,12 +16129,12 @@ impl Tweaker {
             return;
         }
         let tip = sidebar
-            .child(live_id!(ident_footer))
-            .child(live_id!(scope_row))
-            .child(live_id!(scope_tip));
+            .child(id!(ident_footer))
+            .child(id!(scope_row))
+            .child(id!(scope_tip));
         // Measure what is on screen before it changes, so the next show can
         // place itself against a real height instead of the fallback.
-        let measured = tip.child(live_id!(content)).area().clipped_rect(cx);
+        let measured = tip.child(id!(content)).area().clipped_rect(cx);
         if measured.size.y > 0.0 {
             self.scope_tip_size = measured.size;
         }
@@ -15884,9 +16161,9 @@ impl Tweaker {
     fn scope_tip_hover(&mut self, cx: &mut Cx, abs: Vec2d) {
         let Some(sidebar) = self.sidebar.as_ref() else { return };
         let row = sidebar
-            .child(live_id!(ident_footer))
-            .child(live_id!(scope_row));
-        let line = row.child(live_id!(scope_line));
+            .child(id!(ident_footer))
+            .child(id!(scope_row));
+        let line = row.child(id!(scope_line));
         let over = if !tweak_is_on() {
             0
         } else {
@@ -15894,11 +16171,11 @@ impl Tweaker {
                 let rect = id.area().clipped_rect(cx);
                 rect.size.x > 0.0 && rect.contains(abs)
             };
-            if hit(line.child(live_id!(scope_this))) {
+            if hit(line.child(id!(scope_this))) {
                 1
-            } else if hit(line.child(live_id!(scope_all))) {
+            } else if hit(line.child(id!(scope_all))) {
                 2
-            } else if hit(line.child(live_id!(scope_isolated))) {
+            } else if hit(line.child(id!(scope_isolated))) {
                 3
             } else {
                 0
@@ -15908,10 +16185,10 @@ impl Tweaker {
             return;
         }
         self.scope_tip_shown = over;
-        let tip = row.child(live_id!(scope_tip));
+        let tip = row.child(id!(scope_tip));
         // Measure what is on screen before hiding it, so the next show can
         // place itself against a real height instead of the fallback.
-        let measured = tip.child(live_id!(content)).area().clipped_rect(cx);
+        let measured = tip.child(id!(content)).area().clipped_rect(cx);
         if measured.size.y > 0.0 {
             self.scope_tip_size = measured.size;
         }
@@ -15937,7 +16214,7 @@ impl Tweaker {
         let Some(mut tip) = tip.borrow_mut::<Tooltip>() else { return };
         match over {
             1 => {
-                let rect = line.child(live_id!(scope_this)).area().clipped_rect(cx);
+                let rect = line.child(id!(scope_this)).area().clipped_rect(cx);
                 tip.show_with_options(
                     cx,
                     place(rect),
@@ -15947,7 +16224,7 @@ impl Tweaker {
                 );
             }
             2 if confined => {
-                let rect = line.child(live_id!(scope_all)).area().clipped_rect(cx);
+                let rect = line.child(id!(scope_all)).area().clipped_rect(cx);
                 tip.show_with_options(
                     cx,
                     place(rect),
@@ -15959,7 +16236,7 @@ impl Tweaker {
                 );
             }
             2 => {
-                let rect = line.child(live_id!(scope_all)).area().clipped_rect(cx);
+                let rect = line.child(id!(scope_all)).area().clipped_rect(cx);
                 tip.show_with_options(
                     cx,
                     place(rect),
@@ -15971,7 +16248,7 @@ impl Tweaker {
                 );
             }
             3 => {
-                let rect = line.child(live_id!(scope_isolated)).area().clipped_rect(cx);
+                let rect = line.child(id!(scope_isolated)).area().clipped_rect(cx);
                 tip.show_with_options(
                     cx,
                     place(rect),
@@ -16001,9 +16278,9 @@ impl Tweaker {
     fn live_apply(&mut self, cx: &mut Cx) {
         let Some(sidebar) = self.sidebar.as_ref() else { return };
         let editor = sidebar
-            .child(live_id!(shader_col))
-            .child(live_id!(src_scroll))
-            .child(live_id!(shader_src));
+            .child(id!(shader_col))
+            .child(id!(src_scroll))
+            .child(id!(shader_src));
         let text = editor.text();
         if text == self.live_last_applied || !text.contains("fn") {
             return;
@@ -16373,84 +16650,14 @@ impl Tweaker {
             // that one returns early when there is no selection, so the
             // number moved under the finger and the stack never opened.
             if self.spread_uid != 0 && widget_action.widget_uid.0 == self.spread_uid {
-                match widget_action.cast::<FabValueInputAction>() {
-                    FabValueInputAction::Changed(v) | FabValueInputAction::Ended(v) => {
-                        cx.sploded_set_spread(v as f32);
-                    }
-                    FabValueInputAction::Reset => {
-                        cx.sploded_set_spread(SPLODED_SPREAD_DEFAULT);
-                        if let Some(ui) = self.spread_ui.as_ref() {
-                            let field = ui.child(live_id!(value));
-                            if let Some(mut field) = field.borrow_mut::<FabValueInput>() {
-                                field.set_value(cx, SPLODED_SPREAD_DEFAULT as f64);
-                            };
-                        }
-                    }
-                    _ => {}
-                }
+                self.spread_action(cx, widget_action);
                 continue;
             }
             if (self.note_text_uid != 0 && widget_action.widget_uid.0 == self.note_text_uid)
                 || (self.prompt_field_uid != 0
                     && widget_action.widget_uid.0 == self.prompt_field_uid)
             {
-                if let TextInputAction::Changed(text) = widget_action.cast::<TextInputAction>() {
-                    let is_notes = widget_action.widget_uid.0 == self.note_text_uid;
-                    if !is_notes {
-                        // The prompt box is synced on every keystroke, not
-                        // only on send: the draw re-seeds the box from the
-                        // session whenever the caret is elsewhere, and a
-                        // session that only knew about sent messages handed
-                        // back an empty box -- or the last recalled one --
-                        // the moment you clicked the widget you were writing
-                        // about, with the caret left mid-string.
-                        session().lock().unwrap().prompt = text.clone();
-                    }
-                    // A fresh `@` arms a widget pick: the next click in the
-                    // app names something INTO the note. Counted rather than
-                    // matched at the end, so an `@` typed mid-sentence arms
-                    // it too, and deleting one disarms. Each box keeps its
-                    // own count.
-                    let ats = text.matches('@').count();
-                    let before = if is_notes { self.note_at_count } else { self.prompt_at_count };
-                    if ats > before {
-                        let mut s = session().lock().unwrap();
-                        s.mention = true;
-                        s.mention_from_prompt = !is_notes;
-                        drop(s);
-                        log!("TWEAK @mention armed: click the widget to name it");
-                        self.redraw_overlay(cx);
-                    } else if ats < before {
-                        session().lock().unwrap().mention = false;
-                        self.redraw_overlay(cx);
-                    }
-                    if is_notes {
-                        self.note_at_count = ats;
-                    } else {
-                        self.prompt_at_count = ats;
-                    }
-                    // The notes field is the only one whose text belongs to a
-                    // record; the prompt's box belongs to nobody until it is
-                    // sent. Guard on the field being SEEDED for the path,
-                    // because the selection and the field can differ for a
-                    // frame.
-                    let showing = self.note_path(cx).as_deref()
-                        == Some(self.note_key_shown.as_str());
-                    let path = self.note_path(cx).filter(|_| showing && is_notes);
-                    if let Some(path) = path {
-                        let mut s = session().lock().unwrap();
-                        let mut pinned = false;
-                        if let Some(note) = s.notes.iter_mut().find(|n| n.path == path) {
-                            note.text = text.clone();
-                            pinned = !note.text.trim().is_empty();
-                        }
-                        if pinned {
-                            let notes = s.notes.clone();
-                            drop(s);
-                            note_store_save(&notes);
-                        }
-                    }
-                }
+                self.note_text_action(cx, widget_action);
             }
             // The identity row's name field: a rename is a REQUEST, not a
             // live edit. The name is a LiveId the source assigned and every
@@ -16463,76 +16670,7 @@ impl Tweaker {
                     self.request_rename(cx, text.trim());
                 }
             }
-            {
-                let uid = widget_action.widget_uid.0;
-                if uid != 0 {
-                    if let Some(slot) = self.build_uids.iter().position(|u| *u == uid) {
-                        if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                            self.build_button(cx, slot);
-                        }
-                    } else if let Some(group) = self
-                        .palette_heads
-                        .iter()
-                        .find(|(u, _)| *u == uid)
-                        .map(|(_, g)| g.clone())
-                    {
-                        if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                            match self.palette_open.iter().position(|g| *g == group) {
-                                Some(i) => {
-                                    self.palette_open.remove(i);
-                                }
-                                None => self.palette_open.push(group),
-                            }
-                            self.redraw_sidebar(cx);
-                        }
-                    } else if uid == self.palette_starred_uid {
-                        if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                            self.palette_starred_only = !self.palette_starred_only;
-                            self.redraw_sidebar(cx);
-                        }
-                    } else if let Some(&(_, index)) =
-                        self.palette_stars.iter().find(|(u, _)| *u == uid)
-                    {
-                        if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                            if let Some(entry) = self.palette_entries.get(index) {
-                                let name = entry.name.clone();
-                                if !self.palette_starred.remove(&name) {
-                                    self.palette_starred.insert(name);
-                                }
-                                palette_favourites_save(&self.palette_starred);
-                                self.redraw_sidebar(cx);
-                            }
-                        }
-                    } else if let Some(&(_, index)) =
-                        self.palette_visible.iter().find(|(u, _)| *u == uid)
-                    {
-                        match widget_action.cast::<ButtonAction>() {
-                            ButtonAction::Pressed(_) if self.design.is_some() => {
-                                // A press arms a drag onto the canvas; a
-                                // release on the row is a plain click.
-                                self.palette_drag = Some(index);
-                                cx.start_dragging(vec![DragItem::String {
-                                    value: "design-palette".to_string(),
-                                    internal_id: Some(LiveId(index as u64)),
-                                }]);
-                            }
-                            ButtonAction::Clicked(_) => {
-                                // The press's drag ended on the row: a click.
-                                self.palette_drag = None;
-                                self.build_insert(cx, index);
-                            }
-                            _ => {}
-                        }
-                    } else if uid == self.palette_filter_uid {
-                        if let TextInputAction::Changed(text) =
-                            widget_action.cast::<TextInputAction>()
-                        {
-                            self.palette_filter = text;
-                            self.redraw_sidebar(cx);
-                        }
-                    }
-                }
-            }
+            self.palette_action(cx, widget_action);
             if self.tab_uids.contains(&widget_action.widget_uid.0)
                 && widget_action.widget_uid.0 != 0
             {
@@ -16545,942 +16683,1163 @@ impl Tweaker {
                     self.set_panel_tab(cx, index);
                 }
             }
-            if self.theme_pick_uid != 0 && widget_action.widget_uid.0 == self.theme_pick_uid {
-                if let DropDownAction::Select(index) = widget_action.cast::<DropDownAction>() {
-                    self.apply_theme_choice(cx, index);
-                }
-            }
-            if self.theme_name_uid != 0 && widget_action.widget_uid.0 == self.theme_name_uid {
-                match widget_action.cast::<TextInputAction>() {
-                    TextInputAction::Changed(text) => {
-                        // A different name is a different question, so the
-                        // offer to replace the last one lapses -- and so does
-                        // an offer to DELETE, which was asked about a theme
-                        // and not about whatever is being typed now.
-                        let typed = crate::theme_store::normalize_name(&text);
-                        if self.pending_replace() != typed.as_deref() {
-                            self.theme_confirm = None;
-                        }
-                        self.theme_name = text;
-                    }
-                    // Enter in the box is the same press as the button.
-                    TextInputAction::Returned(text, _) => {
-                        self.theme_name = text;
-                        self.save_theme_as(cx);
-                    }
-                    _ => {}
-                }
-            }
-            if self.theme_save_uid != 0 && widget_action.widget_uid.0 == self.theme_save_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.save_theme_as(cx);
-                }
-            }
-            if self.theme_delete_uid != 0 && widget_action.widget_uid.0 == self.theme_delete_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.delete_saved_theme(cx);
-                }
-            }
-            if self.eq_fold_uid != 0 && widget_action.widget_uid.0 == self.eq_fold_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.toggle_equalizer(cx);
-                }
-            }
-            // The two switch rows. Written as a pair each rather than a
-            // branch each, because a rung that answers differently from its
-            // neighbour is how a radio row stops being one.
-            for (uid, appearance) in
-                [(self.eq_dark_uid, Appearance::Dark), (self.eq_light_uid, Appearance::Light)]
-            {
-                if uid != 0 && widget_action.widget_uid.0 == uid {
-                    if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                        self.eq_set_appearance(appearance);
-                        self.redraw_sidebar(cx);
-                    }
-                }
-            }
-            for (uid, mode) in [
-                (self.eq_absolute_uid, WeightMode::Absolute),
-                (self.eq_relative_uid, WeightMode::Relative),
-            ] {
-                if uid != 0 && widget_action.widget_uid.0 == uid {
-                    if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                        self.eq_set_mode(mode);
-                        self.redraw_sidebar(cx);
-                    }
-                }
-            }
-            if self.eq_random_uid != 0 && widget_action.widget_uid.0 == self.eq_random_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.eq_surprise();
-                    self.redraw_sidebar(cx);
-                }
-            }
-            if let Some(index) = self
-                .eq_row_uids
-                .iter()
-                .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
-            {
-                match widget_action.cast::<FabSliderAction>() {
-                    // Every move of the thumb lands here and NOT in an
-                    // install: see `eq_weight_moved`. The rows are redrawn
-                    // and nothing else is -- until a mix goes in, the app is
-                    // still wearing the theme it was already wearing, and a
-                    // redraw of the whole tree per pointer move is the panel
-                    // making its own drag expensive.
-                    FabSliderAction::Changed(weight) => {
-                        self.eq_weight_moved(index, weight);
-                        self.redraw_panel(cx);
-                    }
-                    // The thumb was let go: this is the value somebody chose,
-                    // so it does not wait for the settle to come round again.
-                    // A drag that stopped twenty milliseconds short of the
-                    // interval must not leave the app a blend behind what the
-                    // rows read.
-                    FabSliderAction::Ended(weight) => {
-                        self.eq_gesture_ended(index, weight);
-                        self.redraw_panel(cx);
-                    }
-                    // The name was clicked: that theme comes out of the mix.
-                    FabSliderAction::Reset => {
-                        self.eq_row_cleared(index);
-                        self.redraw_panel(cx);
-                    }
-                    _ => {}
-                }
-            }
-            if self.tb_fold_uid != 0 && widget_action.widget_uid.0 == self.tb_fold_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.toggle_theme_builder(cx);
-                }
-            }
-            // The four colours. `Changed` is every frame of a drag round the
-            // wheel and `Ended` is the release, so the two go the two ways a
-            // slider's do: the first collects on the settle, the second is a
-            // commit and does not wait.
-            if let Some(which) = self
-                .tb_color_uids
-                .iter()
-                .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
-            {
-                match widget_action.cast::<FabColorPickAction>() {
-                    FabColorPickAction::Changed(v) => {
-                        if self.tb_drag_from.is_none() {
-                            self.tb_drag_from = Some(self.tb_builder.rebuilds());
-                        }
-                        self.tb_color_moving(which, packed_of([v.x, v.y, v.z, v.w]));
-                        self.redraw_panel(cx);
-                    }
-                    FabColorPickAction::Ended(v) => {
-                        // What the gesture cost, said once where it can be
-                        // read off a log rather than guessed at: the module
-                        // rebuilds the settle spent, which are the drag's
-                        // seconds over the settle interval and no more. The
-                        // app's own layout costs a colour nothing to follow:
-                        // the panel's room is kept back by the window as it
-                        // lays the body out, not applied to the body.
-                        if let Some(rebuilds) = self.tb_drag_from.take() {
-                            log!(
-                                "TWEAK colour drag cost: module_rebuilds={}",
-                                self.tb_builder.rebuilds() - rebuilds
-                            );
-                        }
-                        self.tb_color_ended(which, packed_of([v.x, v.y, v.z, v.w]));
-                        self.redraw_panel(cx);
-                    }
-                    // Opening a square's popover is touching it, and it is
-                    // the one way of touching a square that need not change
-                    // its colour at all: a person who opened the primary and
-                    // shut it again has still said which of the four they
-                    // are working on.
-                    FabColorPickAction::Opened => {
-                        self.tb_color_opened = Some(which);
-                        self.tb_seed_touched(which);
-                        self.redraw_panel(cx);
-                    }
-                    // A colour carried onto another square or into a gap.
-                    // The names stay where they are, because they are the
-                    // roles; the colours under them move.
-                    FabColorPickAction::DragStarted => {
-                        self.tb_color_carried = Some(which);
-                        self.tb_color_opened = None;
-                        self.tb_mark_drop(cx, None);
-                    }
-                    FabColorPickAction::DragMoved(at) => {
-                        let drop = self.tb_drop_at(cx, which, at);
-                        self.tb_mark_drop(cx, drop);
-                    }
-                    FabColorPickAction::DragDropped(at) => {
-                        let drop = self.tb_drop_at(cx, which, at);
-                        self.tb_color_carried = None;
-                        self.tb_mark_drop(cx, None);
-                        if let Some(drop) = drop {
-                            self.tb_colors_dropped(which, drop);
-                        }
-                        self.redraw_panel(cx);
-                    }
-                    FabColorPickAction::DragCancelled => {
-                        self.tb_color_carried = None;
-                        self.tb_mark_drop(cx, None);
-                    }
-                    // The popover's own eyedropper: the host owns it,
-                    // because it is the host that knows the window. Armed
-                    // with the name of THIS colour, so the pixel that is
-                    // clicked comes back to the square that asked for it.
-                    FabColorPickAction::Eyedropper => {
-                        log!(
-                            "TWEAK eyedropper armed for the {} colour \u{2014} click a pixel in the app",
-                            TB_COLOR_NAMES[which]
-                        );
-                        session().lock().unwrap().eyedrop = Some(TB_COLOR_PROPS[which].to_string());
-                        cx.set_cursor(MouseCursor::Crosshair);
-                    }
-                    _ => {}
-                }
-            }
-            if self.tb_random_uid != 0 && widget_action.widget_uid.0 == self.tb_random_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.tb_surprise();
-                    self.redraw_sidebar(cx);
-                }
-            }
-            if self.tb_adjust_uid != 0 && widget_action.widget_uid.0 == self.tb_adjust_uid {
-                if let CheckBoxAction::Change(on) = widget_action.cast::<CheckBoxAction>() {
-                    self.tb_adjust_chosen(on);
-                    self.redraw_sidebar(cx);
-                }
-            }
-            if self.tb_text_color_uid != 0 && widget_action.widget_uid.0 == self.tb_text_color_uid {
-                if let DropDownAction::Select(entry) = widget_action.cast::<DropDownAction>() {
-                    let count = self.tb_builder.params().color_count;
-                    self.tb_text_color_chosen(tb_text_of_entry_at(entry, count));
-                    self.redraw_sidebar(cx);
-                }
-            }
-            if let Some(at) = self
-                .tb_count_uids
-                .iter()
-                .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
-            {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.tb_count_chosen(COLOR_COUNTS[at]);
-                    self.redraw_sidebar(cx);
-                }
-            }
-            // A palette off the carousel. A press and not a drag, so the
-            // theme goes on at once -- and the row is left exactly as it
-            // stands, because a row that reshuffles itself under the hand
-            // choosing from it is a row nobody can point at twice.
-            if self.tb_carousel_uid != 0 && widget_action.widget_uid.0 == self.tb_carousel_uid {
-                if let FabPaletteCarouselAction::Pick(index) = widget_action.cast::<FabPaletteCarouselAction>() {
-                    self.tb_chip_pressed(index);
-                    self.redraw_sidebar(cx);
-                }
-            }
-            // The arrows at the row's ends: a page along it, back or on.
-            if let Some(at) = [self.tb_strip_prev_uid, self.tb_strip_next_uid]
-                .iter()
-                .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
-            {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.tb_arrow_pressed(cx, at == 1);
-                }
-            }
-            if let Some(index) = self
-                .tb_row_uids
-                .iter()
-                .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
-            {
-                // A row that is off answers nothing, whatever reached it.
-                let params = self.tb_builder.params();
-                if let Some(which) = BuildRow::ALL.get(index).copied().filter(|which| which.enabled(&params)) {
-                    match widget_action.cast::<FabSliderAction>() {
-                        // Every move lands here and NOT in an install: see
-                        // `tb_row_moved`, and `eq_weight_moved` for why.
-                        FabSliderAction::Changed(shown) => {
-                            if self.tb_drag_from.is_none() {
-                                self.tb_drag_from = Some(self.tb_builder.rebuilds());
-                            }
-                            self.tb_row_moved(which, shown);
-                            self.redraw_panel(cx);
-                        }
-                        FabSliderAction::Ended(shown) => {
-                            self.tb_gesture_ended(which, shown);
-                            self.redraw_panel(cx);
-                            // What the gesture cost, on the same terms a
-                            // colour drag says it in: see the release of a
-                            // square's popover below. A slider pays the same
-                            // rebuilds and used to pay more of them.
-                            if let Some(rebuilds) = self.tb_drag_from.take() {
-                                log!(
-                                    "TWEAK slider drag cost: module_rebuilds={}",
-                                    self.tb_builder.rebuilds() - rebuilds
-                                );
-                            }
-                        }
-                        // The name was clicked: that one setting goes back
-                        // to the house theme's value.
-                        FabSliderAction::Reset => {
-                            self.tb_row_cleared(which);
-                            self.redraw_panel(cx);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // A press on a settings row's lock, on whichever of its two
-            // faces was up: both say the same thing, which is to turn this
-            // row's lock over. Nothing is installed -- a lock changes no
-            // value, it changes what the NEXT die or palette is allowed to
-            // do to one.
-            if let Some(index) = self
-                .tb_lock_uids
-                .iter()
-                .position(|faces| faces.iter().any(|uid| *uid != 0 && *uid == widget_action.widget_uid.0))
-            {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.tb_locks[index] = !self.tb_locks[index];
-                    self.redraw_sidebar(cx);
-                }
-            }
+            self.theme_store_action(cx, widget_action);
+            self.equalizer_action(cx, widget_action);
+            self.theme_builder_action(cx, widget_action);
             if self.tree_list_uid != 0 && widget_action.widget_uid.0 == self.tree_list_uid {
-                match widget_action.cast::<FileTreeAction>() {
-                    FileTreeAction::FileClicked(id) | FileTreeAction::FolderClicked(id) => {
-                        // Tree node click: pin that widget, exactly like a
-                        // body pick (drives 2D outline AND the 3D view).
-                        let target = id.0;
-                        // ...and put it ON SCREEN first. Selecting something
-                        // behind an unselected tab or a closed fold outlines
-                        // nothing and fills the panel with a widget nobody
-                        // can see.
-                        reveal_widget(cx, target);
-                        let widget = cx.widget_tree().widget(WidgetUid(target));
-                        if widget.try_widget_uid().is_some() {
-                            let rect = widget.area().clipped_rect_union(cx);
-                            let ids = cx.widget_tree().path_to(WidgetUid(target));
-                            let path = ids
-                                .iter()
-                                .map(|id| live_id_token(*id))
-                                .collect::<Vec<_>>()
-                                .join(".");
-                            let ty = widget
-                                .widget_type_id()
-                                .and_then(|type_id| {
-                                    widget_type_names(cx).get(&type_id).copied()
-                                })
-                                .map(live_id_token)
-                                .unwrap_or_else(|| "-".to_string());
-                            session().lock().unwrap().pinned = Some(TweakPick {
-                                uid: target,
-                                path,
-                                ty,
-                                rect,
-                                window_id: self.my_window.unwrap_or(0),
-                                band: None,
-                                level: 0,
-                            });
-                            self.rows_uid = 0;
-                            self.redraw_overlay(cx);
-                            self.redraw_sidebar(cx);
-                        }
-                    }
-                    FileTreeAction::NodeHovered(id) => {
-                        // Tree hover: outline that widget in the body/3D.
-                        let widget = cx.widget_tree().widget(WidgetUid(id.0));
-                        if widget.try_widget_uid().is_some() {
-                            let rect = widget.area().clipped_rect_union(cx);
-                            if rect.size.x > 0.0 {
-                                session().lock().unwrap().hover = Some(TweakPick {
-                                    uid: id.0,
-                                    path: String::new(),
-                                    ty: String::new(),
-                                    rect,
-                                    window_id: self.my_window.unwrap_or(0),
-                                    band: None,
-                                    level: 0,
-                                });
-                                self.tree_hover_active = true;
-                                self.redraw_overlay(cx);
-                            }
-                        }
-                    }
-                    FileTreeAction::NodeHoverEnded(_) => {
-                        if self.tree_hover_active {
-                            self.tree_hover_active = false;
-                            session().lock().unwrap().hover = None;
-                            self.redraw_overlay(cx);
-                        }
-                    }
-                    FileTreeAction::ShouldFileStartDrag(id) => {
-                        // With a design session open a row can be dragged to
-                        // another place in the tree: the drop moves the
-                        // widget's literal in the source.
-                        if self.design.is_some() {
-                            self.tree_drag = true;
-                            if let Some(tree) = self.tree_widget() {
-                                if let Some(mut tree) = tree.borrow_mut::<FileTree>() {
-                                    tree.start_dragging_file_node(
-                                        cx,
-                                        id,
-                                        vec![DragItem::String {
-                                            value: "design-node".to_string(),
-                                            internal_id: Some(id),
-                                        }],
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                self.tree_node_action(cx, widget_action);
             }
-            if self.select_uid != 0 && widget_action.widget_uid.0 == self.select_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    let locked = {
-                        let mut s = session().lock().unwrap();
-                        s.selection_locked = !s.selection_locked;
-                        // Nothing is under the pointer as far as the overlay
-                        // is concerned any more; a stale hover outline would
-                        // sit there until something else redrew it away.
-                        s.hover = None;
-                        s.selection_locked
-                    };
-                    log!(
-                        "TWEAK select {}",
-                        if locked { "off - selection locked, mouse to the app" } else { "on" }
-                    );
-                    self.redraw_sidebar(cx);
-                    self.redraw_overlay(cx);
-                }
-            }
-            if self.sploded_uid != 0 && widget_action.widget_uid.0 == self.sploded_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    // The 2.5D exploded z-layer view. Inspection-only while
-                    // up (input belongs to the mode): exit with Escape or this button.
-                    cx.sploded_toggle();
-                    // The toggle is deferred to the next event; read the
-                    // state it WILL have, not the one it still has.
-                    self.sploded_armed = cx.sploded_will_be_active();
-                    log!("TWEAK sploded view {}", if self.sploded_armed { "ON" } else { "off" });
-                }
-            }
-            if self.find_uid != 0 && widget_action.widget_uid.0 == self.find_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.search_mode = !self.search_mode;
-                    self.search_hit = 0;
-                    log!("TWEAK filter box {}", if self.search_mode { "searches" } else { "filters" });
-                    if self.search_mode {
-                        self.scroll_to_hit(cx);
-                    }
-                    self.redraw_sidebar(cx);
-                }
-            }
-            if self.prev_uid != 0 && widget_action.widget_uid.0 == self.prev_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.search_step(cx, -1);
-                }
-            }
-            if self.next_uid != 0 && widget_action.widget_uid.0 == self.next_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.search_step(cx, 1);
-                }
-            }
-            if self.search_uid != 0 && widget_action.widget_uid.0 == self.search_uid {
-                match widget_action.cast::<TextInputAction>() {
-                    TextInputAction::Changed(text) => {
-                        self.filter = text.to_lowercase();
-                        self.search_hit = 0;
-                        if self.search_mode {
-                            self.scroll_to_hit(cx);
-                        }
-                        self.redraw_sidebar(cx);
-                    }
-                    // Enter walks the hits, like the arrows.
-                    TextInputAction::Returned(_, modifiers) if self.search_mode => {
-                        self.search_step(cx, if modifiers.shift { -1 } else { 1 });
-                    }
-                    TextInputAction::Escaped => {
-                        self.filter.clear();
-                        if let Some(sidebar) = self.sidebar.as_ref() {
-                            sidebar
-                                .child(live_id!(filter_row))
-                                .child(live_id!(search))
-                                .child(live_id!(input))
-                                .set_text(cx, "");
-                        }
-                        cx.set_key_focus(Area::Empty);
-                        self.redraw_sidebar(cx);
-                    }
-                    _ => {}
-                }
-            }
+            self.filter_row_action(cx, widget_action);
         }
         // The Theme tab edits the theme itself: no widget is selected.
         let theme = self.panel_tab == PanelTab::Theme;
         let Some(sel) = sel.or_else(|| theme.then(TweakPick::default)) else {
             return;
         };
-        #[derive(Clone)]
-        enum Edit {
-            Apply(String),
-            Revert(usize, String),
-            HoldOn(usize),
-            HoldOff,
-            Eyedrop(String),
-            /// Fill a just-opened colour popover's palette strip.
-            Palette(u64),
-            /// Pulse a theme colour by name (None: stop).
-            PulseName(Option<String>),
-        }
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut resets: Vec<String> = Vec::new();
-        let mut const_edits: Vec<(usize, Option<f64>)> = Vec::new();
+        let mut out = SidebarEdits::default();
         for action in actions {
             let Some(widget_action) = action.as_widget_action() else {
                 continue;
             };
-            let action_uid = widget_action.widget_uid.0;
-            // The exploded view's spread knob: level separation, live.
-            if self.shader_src_uid != 0 && action_uid == self.shader_src_uid {
-                // The editor only reports document changes: live code
-                // settles 200ms after the last keystroke.
-                self.live_timer = cx.start_timeout(0.2);
-                continue;
+            self.collect_sidebar_edits(cx, widget_action, &mut out);
+        }
+        self.apply_sidebar_edits(cx, &sel, theme, out);
+    }
+
+    /// The exploded view's spread readout.
+    #[inline(never)]
+    fn spread_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        match widget_action.cast::<FabValueInputAction>() {
+            FabValueInputAction::Changed(v) | FabValueInputAction::Ended(v) => {
+                cx.sploded_set_spread(v as f32);
             }
-            if action_uid != 0 && action_uid == self.scope_isolated_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    let confined = {
-                        let mut s = session().lock().unwrap();
-                        s.scope_unconfined = !s.scope_unconfined;
-                        !s.scope_unconfined
+            FabValueInputAction::Reset => {
+                cx.sploded_set_spread(SPLODED_SPREAD_DEFAULT);
+                if let Some(ui) = self.spread_ui.as_ref() {
+                    let field = ui.child(id!(value));
+                    if let Some(mut field) = field.borrow_mut::<FabValueInput>() {
+                        field.set_value(cx, SPLODED_SPREAD_DEFAULT as f64);
                     };
-                    log!(
-                        "TWEAK scope isolated {}",
-                        if confined { "on: all stays inside the isolated branch" } else { "off: all reaches the whole app" }
-                    );
-                    self.redraw_sidebar(cx);
                 }
             }
-            if action_uid != 0 && (action_uid == self.scope_this_uid || action_uid == self.scope_all_uid) {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    let all = action_uid == self.scope_all_uid;
-                    session().lock().unwrap().scope_all = all;
-                    log!("TWEAK scope {}", if all { "all — every widget of the type" } else { "this — specialise this instance" });
-                    self.rows_uid = 0;
-                    self.redraw_sidebar(cx);
-                }
-                continue;
+            _ => {}
+        }
+    }
+
+    /// Typing in the notes field or the prompt box.
+    #[inline(never)]
+    fn note_text_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        if let TextInputAction::Changed(text) = widget_action.cast::<TextInputAction>() {
+            let is_notes = widget_action.widget_uid.0 == self.note_text_uid;
+            if !is_notes {
+                // The prompt box is synced on every keystroke, not
+                // only on send: the draw re-seeds the box from the
+                // session whenever the caret is elsewhere, and a
+                // session that only knew about sent messages handed
+                // back an empty box -- or the last recalled one --
+                // the moment you clicked the widget you were writing
+                // about, with the caret left mid-string.
+                session().lock().unwrap().prompt = text.clone();
             }
-            if let Some((index, name)) = self.rows.iter().enumerate().find_map(|(i, b)| {
-                if b.theme_uid != 0 && b.theme_uid == action_uid {
-                    b.theme_match.clone().map(|n| (i, n))
-                } else {
-                    None
-                }
-            }) {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    edits.push(Edit::Apply(format!("{}: theme.{}", self.rows[index].prop, name)));
-                }
-                continue;
+            // A fresh `@` arms a widget pick: the next click in the
+            // app names something INTO the note. Counted rather than
+            // matched at the end, so an `@` typed mid-sentence arms
+            // it too, and deleting one disarms. Each box keeps its
+            // own count.
+            let ats = text.matches('@').count();
+            let before = if is_notes { self.note_at_count } else { self.prompt_at_count };
+            if ats > before {
+                let mut s = session().lock().unwrap();
+                s.mention = true;
+                s.mention_from_prompt = !is_notes;
+                drop(s);
+                log!("TWEAK @mention armed: click the widget to name it");
+                self.redraw_overlay(cx);
+            } else if ats < before {
+                session().lock().unwrap().mention = false;
+                self.redraw_overlay(cx);
             }
-            if self.states_pause_uid != 0 && action_uid == self.states_pause_uid {
+            if is_notes {
+                self.note_at_count = ats;
+            } else {
+                self.prompt_at_count = ats;
+            }
+            // The notes field is the only one whose text belongs to a
+            // record; the prompt's box belongs to nobody until it is
+            // sent. Guard on the field being SEEDED for the path,
+            // because the selection and the field can differ for a
+            // frame.
+            let showing = self.note_path(cx).as_deref()
+                == Some(self.note_key_shown.as_str());
+            let path = self.note_path(cx).filter(|_| showing && is_notes);
+            if let Some(path) = path {
+                let mut s = session().lock().unwrap();
+                let mut pinned = false;
+                if let Some(note) = s.notes.iter_mut().find(|n| n.path == path) {
+                    note.text = text.clone();
+                    pinned = !note.text.trim().is_empty();
+                }
+                if pinned {
+                    let notes = s.notes.clone();
+                    drop(s);
+                    note_store_save(&notes);
+                }
+            }
+        }
+    }
+
+    /// The Build tab's buttons, palette rows and palette filter.
+    #[inline(never)]
+    fn palette_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        let uid = widget_action.widget_uid.0;
+        if uid != 0 {
+            if let Some(slot) = self.build_uids.iter().position(|u| *u == uid) {
                 if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.states_paused = !self.states_paused;
-                    if !self.states_paused {
-                        self.states_frame = cx.new_next_frame();
+                    self.build_button(cx, slot);
+                }
+            } else if let Some(group) = self
+                .palette_heads
+                .iter()
+                .find(|(u, _)| *u == uid)
+                .map(|(_, g)| g.clone())
+            {
+                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                    match self.palette_open.iter().position(|g| *g == group) {
+                        Some(i) => {
+                            self.palette_open.remove(i);
+                        }
+                        None => self.palette_open.push(group),
                     }
                     self.redraw_sidebar(cx);
                 }
-                continue;
-            }
-            // Center and Zoom act on the isolated branch. Without one the
-            // controls are off; an action that still arrives (a remote edit
-            // by uid) is dropped the same way.
-            if self.view_center_uid != 0 && action_uid == self.view_center_uid {
+            } else if uid == self.palette_starred_uid {
                 if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    let next = self.view_state().center_toggled();
-                    if next != self.view_state() {
-                        self.set_view_state(next);
-                        self.apply_view_focus(cx);
+                    self.palette_starred_only = !self.palette_starred_only;
+                    self.redraw_sidebar(cx);
+                }
+            } else if let Some(&(_, index)) =
+                self.palette_stars.iter().find(|(u, _)| *u == uid)
+            {
+                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                    if let Some(entry) = self.palette_entries.get(index) {
+                        let name = entry.name.clone();
+                        if !self.palette_starred.remove(&name) {
+                            self.palette_starred.insert(name);
+                        }
+                        palette_favourites_save(&self.palette_starred);
                         self.redraw_sidebar(cx);
                     }
                 }
-                continue;
-            }
-            if self.view_zoom_uid != 0 && action_uid == self.view_zoom_uid {
-                if let FabValueInputAction::Changed(v) =
-                    widget_action.cast::<FabValueInputAction>()
+            } else if let Some(&(_, index)) =
+                self.palette_visible.iter().find(|(u, _)| *u == uid)
+            {
+                match widget_action.cast::<ButtonAction>() {
+                    ButtonAction::Pressed(_) if self.design.is_some() => {
+                        // A press arms a drag onto the canvas; a
+                        // release on the row is a plain click.
+                        self.palette_drag = Some(index);
+                        cx.start_dragging(vec![DragItem::String {
+                            value: "design-palette".to_string(),
+                            internal_id: Some(LiveId(index as u64)),
+                        }]);
+                    }
+                    ButtonAction::Clicked(_) => {
+                        // The press's drag ended on the row: a click.
+                        self.palette_drag = None;
+                        self.build_insert(cx, index);
+                    }
+                    _ => {}
+                }
+            } else if uid == self.palette_filter_uid {
+                if let TextInputAction::Changed(text) =
+                    widget_action.cast::<TextInputAction>()
                 {
-                    let next = self.view_state().zoom_set(v as f32);
-                    if next != self.view_state() {
-                        self.set_view_state(next);
-                        self.apply_view_focus(cx);
-                    }
-                }
-                continue;
-            }
-            if self.tree_isolate_uid != 0 && action_uid == self.tree_isolate_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    if self.tree_isolate {
-                        // Off lets go, and the view rests with it: Center
-                        // off, life size — apply_view_focus below pushes it.
-                        let rested = self.view_state().rested();
-                        self.set_view_state(rested);
-                        log!("TWEAK tree isolate off");
-                    } else if self.rows_uid != 0 && self.rows_uid != THEME_ROWS {
-                        // Lock onto what is selected NOW, and stay there.
-                        self.tree_isolate = true;
-                        self.isolate_uid = self.rows_uid;
-                        log!("TWEAK tree isolate on \u{2192} uid {}", self.isolate_uid);
-                    } else {
-                        session().lock().unwrap().vibe_status =
-                            "select something to isolate".to_string();
-                    }
-                    // The tree is rebuilt from a different root, so the
-                    // reveal has to run again for the new shape.
-                    self.tree_scrolled_uid = 0;
-                    self.apply_view_focus(cx);
-                    self.redraw_sidebar(cx);
-                    self.redraw_overlay(cx);
-                }
-                continue;
-            }
-            // The prompt strip's buttons and the Spec tab's cross. These sat
-            // inside the note card's action block and went out with it; the
-            // keys kept working, which is why nothing looked wrong.
-            if self.spec_clear_uid != 0 && action_uid == self.spec_clear_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.spec_clear_notes(cx);
-                }
-                continue;
-            }
-            if self.prompt_queue_uid != 0 && action_uid == self.prompt_queue_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.prompt_queue(cx);
-                }
-                continue;
-            }
-            if self.prompt_send_uid != 0 && action_uid == self.prompt_send_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.prompt_send(cx);
-                }
-                continue;
-            }
-            if self.shader_fold_uid != 0 && action_uid == self.shader_fold_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    self.shader_src_open = !self.shader_src_open;
+                    self.palette_filter = text;
                     self.redraw_sidebar(cx);
                 }
-                continue;
-            }
-            // Composite-row fields (size pair, box legs, spacing, align
-            // dots, link toggles) are not rows; resolve them first.
-            if let Some((_, prop)) = self
-                .composite_fields
-                .iter()
-                .find(|(uid, _)| *uid == action_uid)
-                .cloned()
-            {
-                match widget_action.cast::<FabValueInputAction>() {
-                    FabValueInputAction::Reset => {
-                        resets.push(prop.clone());
-                        continue;
-                    }
-                    FabValueInputAction::Changed(v) => {
-                        // A Fill's weight or shrink: the whole Fill goes
-                        // back, with the one field changed.
-                        if let Some((axis, key)) = prop.split_once('#') {
-                            let chunk = if axis == "abs_pos" {
-                                Some(self.abs_chunk(key, v))
-                            } else if axis == "cell" {
-                                self.cell_chunk(key, &fmt_f64(v))
-                            } else {
-                                Some(self.fill_chunk(axis, key, &fmt_f64(v)))
-                            };
-                            if let Some(chunk) = chunk {
-                                edits.push(Edit::Apply(chunk));
-                            }
-                            continue;
-                        }
-                        // Linked box editor: one leg drives all four.
-                        let link_index = if prop.starts_with("margin.") {
-                            Some(0)
-                        } else if prop.starts_with("padding.") {
-                            Some(1)
-                        } else {
-                            None
-                        };
-                        match link_index {
-                            Some(li) if self.box_link[li] => {
-                                let base = prop.split('.').next().unwrap_or("");
-                                edits.push(Edit::Apply(format!(
-                                    "{base}: Inset{{left: {v} top: {v} right: {v} bottom: {v}}}",
-                                    v = fmt_f64(v)
-                                )));
-                            }
-                            _ => edits.push(Edit::Apply(format!("{prop}: {}", fmt_f64(v)))),
-                        }
-                        continue;
-                    }
-                    FabValueInputAction::Ended(_) => {
-                        edits.push(Edit::HoldOff);
-                        continue;
-                    }
-                    _ => {}
-                }
-                match widget_action.cast::<TextInputAction>() {
-                    TextInputAction::Changed(text) => {
-                        let text = text.trim().to_string();
-                        // A size field takes a mode, points, a CSS spelling
-                        // or an expression; a bound or the aspect takes the
-                        // same and, emptied, clears; the chunk is the one
-                        // the engine accepts for each.
-                        let chunk = if prop == "width" || prop == "height" {
-                            size_chunk(&prop, &text)
-                        } else if let Some((axis, key)) = prop.split_once('#') {
-                            if axis == "cell" {
-                                self.cell_chunk(key, &text)
-                            } else {
-                                (!text.is_empty()).then(|| self.fill_chunk(axis, key, &text))
-                            }
-                        } else if prop == "columns" || prop == "rows" {
-                            tracks_chunk(&prop, &text)
-                        } else if prop == "areas" {
-                            areas_chunk(&text)
-                        } else if prop.starts_with("min_") || prop.starts_with("max_") {
-                            bound_chunk(&prop, &text)
-                        } else if prop == "aspect" {
-                            aspect_chunk(&text)
-                        } else if prop == "container_id" {
-                            // A name is an id; emptied, the source's own
-                            // value comes back, since an id cannot be nil.
-                            if text.is_empty() {
-                                resets.push(prop.clone());
-                                None
-                            } else {
-                                container_chunk(&text)
-                            }
-                        } else {
-                            (!text.is_empty()).then(|| format!("{prop}: {text}"))
-                        };
-                        if let Some(chunk) = chunk {
-                            edits.push(Edit::Apply(chunk));
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if let Some((_, chunk)) = self
-                .composite_clicks
-                .iter()
-                .find(|(uid, _)| *uid == action_uid)
-                .cloned()
-            {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    edits.push(Edit::Apply(chunk));
-                }
-                continue;
-            }
-            if self.abs_uid != 0 && action_uid == self.abs_uid {
-                if let CheckBoxAction::Change(on) = widget_action.cast::<CheckBoxAction>() {
-                    edits.push(Edit::Apply(
-                        if on { "abs_pos: vec2(0, 0)" } else { "abs_pos: nil" }.to_string(),
-                    ));
-                }
-                continue;
-            }
-            if self.dock_uid != 0 && action_uid == self.dock_uid {
-                if let CheckBoxAction::Change(on) = widget_action.cast::<CheckBoxAction>() {
-                    self.request_dock(cx, on);
-                }
-                continue;
-            }
-            if self.convert_uid != 0 && action_uid == self.convert_uid {
-                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
-                    let ty = session().lock().unwrap().pinned.as_ref().map(|s| s.ty.clone());
-                    let to = if ty.as_deref() == Some("Grid") { "flex" } else { "grid" };
-                    self.request_convert(cx, to);
-                }
-                continue;
-            }
-            if let Some(link_index) = self.box_link_uids.iter().position(|uid| *uid == action_uid)
-            {
-                if let CheckBoxAction::Change(v) = widget_action.cast::<CheckBoxAction>() {
-                    self.box_link[link_index] = v;
-                }
-                continue;
-            }
-            // A structured value's component field (vec x/y, inset leg,
-            // metric): apply the whole value (vec) or the touched dotted
-            // sub-key (inset/metrics), which the grammar accepts.
-            if let Some((index, comp)) = self.rows.iter().enumerate().find_map(|(i, b)| {
-                b.comp_uids
-                    .iter()
-                    .position(|u| *u == action_uid)
-                    .map(|c| (i, c % comp_count(b.struct_kind)))
-            }) {
-                self.doc_row = Some(index);
-                match widget_action.cast::<FabValueInputAction>() {
-                    FabValueInputAction::Changed(v) => {
-                        if let Some(chunk) = self.struct_component_chunk(index, comp, v) {
-                            edits.push(Edit::Apply(chunk));
-                        }
-                    }
-                    FabValueInputAction::Ended(_) => edits.push(Edit::HoldOff),
-                    _ => {}
-                }
-                continue;
-            }
-            let Some((index, binding)) = self
-                .rows
-                .iter()
-                .enumerate()
-                .find(|(_, b)| {
-                    (b.field_uid != 0 && b.field_uid == action_uid)
-                        || (b.swatch_uid != 0 && b.swatch_uid == action_uid)
-                        || b.alt_uids.iter().any(|(u, _)| *u == action_uid)
-                })
-                .map(|(i, b)| (i, b.clone()))
-            else {
-                continue;
-            };
-            self.doc_row = Some(index);
-            let is_swatch = (binding.swatch_uid != 0 && binding.swatch_uid == action_uid)
-                || binding.alt_uids.iter().any(|(u, s)| *u == action_uid && *s);
-            match binding.kind {
-                // CASCADE rows are read-only labels; nothing to apply.
-                RowKind::Info => {}
-                RowKind::Num if binding.const_ref.is_some() => {
-                    match widget_action.cast::<FabValueInputAction>() {
-                        FabValueInputAction::Changed(v) => const_edits.push((index, Some(v))),
-                        FabValueInputAction::Ended(v) => {
-                            // A typed value arrives only as Ended.
-                            if binding.value.parse::<f64>().ok() != Some(v) {
-                                const_edits.push((index, Some(v)));
-                            }
-                            edits.push(Edit::HoldOff);
-                        }
-                        FabValueInputAction::Reset => const_edits.push((index, None)),
-                        _ => {}
-                    }
-                }
-                RowKind::Num => match widget_action.cast::<FabValueInputAction>() {
-                    FabValueInputAction::Changed(v) => {
-                        edits.push(Edit::Apply(format!("{}: {}", binding.prop, fmt_f64(v))));
-                    }
-                    FabValueInputAction::Ended(_) => {
-                        edits.push(Edit::HoldOff);
-                    }
-                    FabValueInputAction::Reset => {
-                        resets.push(binding.prop.clone());
-                    }
-                    _ => {}
-                },
-                RowKind::Bool => match widget_action.cast::<CheckBoxAction>() {
-                    CheckBoxAction::Change(v) => {
-                        edits.push(Edit::Apply(format!("{}: {}", binding.prop, v)));
-                    }
-                    _ => {}
-                },
-                RowKind::Text => match widget_action.cast::<TextInputAction>() {
-                    // Text applies LIVE as you type; Enter/blur only end the
-                    // interaction, Escape restores the focus-start value.
-                    TextInputAction::KeyFocus => {
-                        edits.push(Edit::HoldOn(index));
-                    }
-                    TextInputAction::Changed(text) => {
-                        let value = if binding.quoted {
-                            format!("{text:?}")
-                        } else {
-                            text.trim().to_string()
-                        };
-                        if !value.is_empty() {
-                            edits.push(Edit::Apply(format!("{}: {}", binding.prop, value)));
-                        }
-                    }
-                    TextInputAction::Returned(..) | TextInputAction::KeyFocusLost => {
-                        edits.push(Edit::HoldOff);
-                    }
-                    TextInputAction::Escaped => {
-                        if let Some((row, origin)) = self.text_edit_origin.clone() {
-                            if row == index {
-                                edits.push(Edit::Revert(index, origin));
-                            }
-                        }
-                        edits.push(Edit::HoldOff);
-                    }
-                    _ => {}
-                },
-                RowKind::Color if !is_swatch => match widget_action.cast::<TextInputAction>() {
-                    // The hex box: live-apply only when the text parses;
-                    // Enter/blur accept, invalid input reverts.
-                    TextInputAction::KeyFocus => {
-                        edits.push(Edit::HoldOn(index));
-                    }
-                    TextInputAction::Changed(text) => {
-                        if let Some((rgba, had_alpha)) = parse_hex(&text) {
-                            let hex = format_hex(rgba, had_alpha || true);
-                            edits.push(Edit::Apply(format!("{}: {}", binding.prop, hex)));
-                        }
-                    }
-                    TextInputAction::Returned(text, _) => {
-                        match parse_hex(&text) {
-                            Some((rgba, _)) => {
-                                let hex = format_hex(rgba, true);
-                                edits.push(Edit::Apply(format!("{}: {}", binding.prop, hex)));
-                            }
-                            None => {
-                                // Invalid: revert the field to the current value.
-                                edits.push(Edit::Revert(index, binding.value.clone()));
-                            }
-                        }
-                        edits.push(Edit::HoldOff);
-                    }
-                    TextInputAction::KeyFocusLost => {
-                        edits.push(Edit::HoldOff);
-                    }
-                    TextInputAction::Escaped => {
-                        edits.push(Edit::Revert(index, binding.value.clone()));
-                        edits.push(Edit::HoldOff);
-                    }
-                    _ => {}
-                },
-                RowKind::Color => match widget_action.cast::<FabColorPickAction>() {
-                    FabColorPickAction::Changed(v) => {
-                        let hex = format_hex([v.x, v.y, v.z, v.w], true);
-                        edits.push(Edit::Apply(format!("{}: {}", binding.prop, hex)));
-                    }
-                    FabColorPickAction::Opened => {
-                        edits.push(Edit::HoldOn(index));
-                        edits.push(Edit::Palette(binding.swatch_uid));
-                    }
-                    FabColorPickAction::Closed => {
-                        edits.push(Edit::HoldOff);
-                    }
-                    FabColorPickAction::Eyedropper => {
-                        edits.push(Edit::HoldOff);
-                        edits.push(Edit::Eyedrop(binding.prop.clone()));
-                    }
-                    FabColorPickAction::PaletteHover(name) => {
-                        edits.push(Edit::PulseName(name));
-                    }
-                    FabColorPickAction::PalettePick(name) => {
-                        // Bind by reference: the ledger says `theme.color_x`.
-                        edits.push(Edit::HoldOff);
-                        edits.push(Edit::PulseName(None));
-                        edits.push(Edit::Apply(format!("{}: theme.{name}", binding.prop)));
-                    }
-                    _ => {}
-                },
             }
         }
+    }
+
+    /// The Theme tab's picker and its save and delete row.
+    #[inline(never)]
+    fn theme_store_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        if self.theme_pick_uid != 0 && widget_action.widget_uid.0 == self.theme_pick_uid {
+            if let DropDownAction::Select(index) = widget_action.cast::<DropDownAction>() {
+                self.apply_theme_choice(cx, index);
+            }
+        }
+        if self.theme_name_uid != 0 && widget_action.widget_uid.0 == self.theme_name_uid {
+            match widget_action.cast::<TextInputAction>() {
+                TextInputAction::Changed(text) => {
+                    // A different name is a different question, so the
+                    // offer to replace the last one lapses -- and so does
+                    // an offer to DELETE, which was asked about a theme
+                    // and not about whatever is being typed now.
+                    let typed = crate::theme_store::normalize_name(&text);
+                    if self.pending_replace() != typed.as_deref() {
+                        self.theme_confirm = None;
+                    }
+                    self.theme_name = text;
+                }
+                // Enter in the box is the same press as the button.
+                TextInputAction::Returned(text, _) => {
+                    self.theme_name = text;
+                    self.save_theme_as(cx);
+                }
+                _ => {}
+            }
+        }
+        if self.theme_save_uid != 0 && widget_action.widget_uid.0 == self.theme_save_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.save_theme_as(cx);
+            }
+        }
+        if self.theme_delete_uid != 0 && widget_action.widget_uid.0 == self.theme_delete_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.delete_saved_theme(cx);
+            }
+        }
+    }
+
+    /// The theme mixer's switches, die and sliders.
+    #[inline(never)]
+    fn equalizer_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        if self.eq_fold_uid != 0 && widget_action.widget_uid.0 == self.eq_fold_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.toggle_equalizer(cx);
+            }
+        }
+        // The two switch rows. Written as a pair each rather than a
+        // branch each, because a rung that answers differently from its
+        // neighbour is how a radio row stops being one.
+        for (uid, appearance) in
+            [(self.eq_dark_uid, Appearance::Dark), (self.eq_light_uid, Appearance::Light)]
+        {
+            if uid != 0 && widget_action.widget_uid.0 == uid {
+                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                    self.eq_set_appearance(appearance);
+                    self.redraw_sidebar(cx);
+                }
+            }
+        }
+        for (uid, mode) in [
+            (self.eq_absolute_uid, WeightMode::Absolute),
+            (self.eq_relative_uid, WeightMode::Relative),
+        ] {
+            if uid != 0 && widget_action.widget_uid.0 == uid {
+                if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                    self.eq_set_mode(mode);
+                    self.redraw_sidebar(cx);
+                }
+            }
+        }
+        if self.eq_random_uid != 0 && widget_action.widget_uid.0 == self.eq_random_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.eq_surprise();
+                self.redraw_sidebar(cx);
+            }
+        }
+        if let Some(index) = self
+            .eq_row_uids
+            .iter()
+            .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
+        {
+            match widget_action.cast::<FabSliderAction>() {
+                // Every move of the thumb lands here and NOT in an
+                // install: see `eq_weight_moved`. The rows are redrawn
+                // and nothing else is -- until a mix goes in, the app is
+                // still wearing the theme it was already wearing, and a
+                // redraw of the whole tree per pointer move is the panel
+                // making its own drag expensive.
+                FabSliderAction::Changed(weight) => {
+                    self.eq_weight_moved(index, weight);
+                    self.redraw_panel(cx);
+                }
+                // The thumb was let go: this is the value somebody chose,
+                // so it does not wait for the settle to come round again.
+                // A drag that stopped twenty milliseconds short of the
+                // interval must not leave the app a blend behind what the
+                // rows read.
+                FabSliderAction::Ended(weight) => {
+                    self.eq_gesture_ended(index, weight);
+                    self.redraw_panel(cx);
+                }
+                // The name was clicked: that theme comes out of the mix.
+                FabSliderAction::Reset => {
+                    self.eq_row_cleared(index);
+                    self.redraw_panel(cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One of the builder's colour squares.
+    #[inline(never)]
+    fn builder_color_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction, which: usize) {
+        match widget_action.cast::<FabColorPickAction>() {
+            FabColorPickAction::Changed(v) => {
+                if self.tb_drag_from.is_none() {
+                    self.tb_drag_from = Some(self.tb_builder.rebuilds());
+                }
+                self.tb_color_moving(which, packed_of([v.x, v.y, v.z, v.w]));
+                self.redraw_panel(cx);
+            }
+            FabColorPickAction::Ended(v) => {
+                // What the gesture cost, said once where it can be
+                // read off a log rather than guessed at: the module
+                // rebuilds the settle spent, which are the drag's
+                // seconds over the settle interval and no more. The
+                // app's own layout costs a colour nothing to follow:
+                // the panel's room is kept back by the window as it
+                // lays the body out, not applied to the body.
+                if let Some(rebuilds) = self.tb_drag_from.take() {
+                    log!(
+                        "TWEAK colour drag cost: module_rebuilds={}",
+                        self.tb_builder.rebuilds() - rebuilds
+                    );
+                }
+                self.tb_color_ended(which, packed_of([v.x, v.y, v.z, v.w]));
+                self.redraw_panel(cx);
+            }
+            // Opening a square's popover is touching it, and it is
+            // the one way of touching a square that need not change
+            // its colour at all: a person who opened the primary and
+            // shut it again has still said which of the four they
+            // are working on.
+            FabColorPickAction::Opened => {
+                self.tb_color_opened = Some(which);
+                self.tb_seed_touched(which);
+                self.redraw_panel(cx);
+            }
+            // A colour carried onto another square or into a gap.
+            // The names stay where they are, because they are the
+            // roles; the colours under them move.
+            FabColorPickAction::DragStarted => {
+                self.tb_color_carried = Some(which);
+                self.tb_color_opened = None;
+                self.tb_mark_drop(cx, None);
+            }
+            FabColorPickAction::DragMoved(at) => {
+                let drop = self.tb_drop_at(cx, which, at);
+                self.tb_mark_drop(cx, drop);
+            }
+            FabColorPickAction::DragDropped(at) => {
+                let drop = self.tb_drop_at(cx, which, at);
+                self.tb_color_carried = None;
+                self.tb_mark_drop(cx, None);
+                if let Some(drop) = drop {
+                    self.tb_colors_dropped(which, drop);
+                }
+                self.redraw_panel(cx);
+            }
+            FabColorPickAction::DragCancelled => {
+                self.tb_color_carried = None;
+                self.tb_mark_drop(cx, None);
+            }
+            // The popover's own eyedropper: the host owns it,
+            // because it is the host that knows the window. Armed
+            // with the name of THIS colour, so the pixel that is
+            // clicked comes back to the square that asked for it.
+            FabColorPickAction::Eyedropper => {
+                log!(
+                    "TWEAK eyedropper armed for the {} colour \u{2014} click a pixel in the app",
+                    TB_COLOR_NAMES[which]
+                );
+                session().lock().unwrap().eyedrop = Some(TB_COLOR_PROPS[which].to_string());
+                cx.set_cursor(MouseCursor::Crosshair);
+            }
+            _ => {}
+        }
+    }
+
+    /// One of the builder's setting sliders.
+    #[inline(never)]
+    fn builder_row_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction, index: usize) {
+        // A row that is off answers nothing, whatever reached it.
+        let params = self.tb_builder.params();
+        if let Some(which) = BuildRow::ALL.get(index).copied().filter(|which| which.enabled(&params)) {
+            match widget_action.cast::<FabSliderAction>() {
+                // Every move lands here and NOT in an install: see
+                // `tb_row_moved`, and `eq_weight_moved` for why.
+                FabSliderAction::Changed(shown) => {
+                    if self.tb_drag_from.is_none() {
+                        self.tb_drag_from = Some(self.tb_builder.rebuilds());
+                    }
+                    self.tb_row_moved(which, shown);
+                    self.redraw_panel(cx);
+                }
+                FabSliderAction::Ended(shown) => {
+                    self.tb_gesture_ended(which, shown);
+                    self.redraw_panel(cx);
+                    // What the gesture cost, on the same terms a
+                    // colour drag says it in: see the release of a
+                    // square's popover below. A slider pays the same
+                    // rebuilds and used to pay more of them.
+                    if let Some(rebuilds) = self.tb_drag_from.take() {
+                        log!(
+                            "TWEAK slider drag cost: module_rebuilds={}",
+                            self.tb_builder.rebuilds() - rebuilds
+                        );
+                    }
+                }
+                // The name was clicked: that one setting goes back
+                // to the house theme's value.
+                FabSliderAction::Reset => {
+                    self.tb_row_cleared(which);
+                    self.redraw_panel(cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The theme builder's controls.
+    #[inline(never)]
+    fn theme_builder_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        if self.tb_fold_uid != 0 && widget_action.widget_uid.0 == self.tb_fold_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.toggle_theme_builder(cx);
+            }
+        }
+        // The four colours. `Changed` is every frame of a drag round the
+        // wheel and `Ended` is the release, so the two go the two ways a
+        // slider's do: the first collects on the settle, the second is a
+        // commit and does not wait.
+        if let Some(which) = self
+            .tb_color_uids
+            .iter()
+            .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
+        {
+            self.builder_color_action(cx, widget_action, which);
+        }
+        if self.tb_random_uid != 0 && widget_action.widget_uid.0 == self.tb_random_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.tb_surprise();
+                self.redraw_sidebar(cx);
+            }
+        }
+        if self.tb_adjust_uid != 0 && widget_action.widget_uid.0 == self.tb_adjust_uid {
+            if let CheckBoxAction::Change(on) = widget_action.cast::<CheckBoxAction>() {
+                self.tb_adjust_chosen(on);
+                self.redraw_sidebar(cx);
+            }
+        }
+        if self.tb_text_color_uid != 0 && widget_action.widget_uid.0 == self.tb_text_color_uid {
+            if let DropDownAction::Select(entry) = widget_action.cast::<DropDownAction>() {
+                let count = self.tb_builder.params().color_count;
+                self.tb_text_color_chosen(tb_text_of_entry_at(entry, count));
+                self.redraw_sidebar(cx);
+            }
+        }
+        if let Some(at) = self
+            .tb_count_uids
+            .iter()
+            .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
+        {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.tb_count_chosen(COLOR_COUNTS[at]);
+                self.redraw_sidebar(cx);
+            }
+        }
+        // A palette off the carousel. A press and not a drag, so the
+        // theme goes on at once -- and the row is left exactly as it
+        // stands, because a row that reshuffles itself under the hand
+        // choosing from it is a row nobody can point at twice.
+        if self.tb_carousel_uid != 0 && widget_action.widget_uid.0 == self.tb_carousel_uid {
+            if let FabPaletteCarouselAction::Pick(index) = widget_action.cast::<FabPaletteCarouselAction>() {
+                self.tb_chip_pressed(index);
+                self.redraw_sidebar(cx);
+            }
+        }
+        // The arrows at the row's ends: a page along it, back or on.
+        if let Some(at) = [self.tb_strip_prev_uid, self.tb_strip_next_uid]
+            .iter()
+            .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
+        {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.tb_arrow_pressed(cx, at == 1);
+            }
+        }
+        if let Some(index) = self
+            .tb_row_uids
+            .iter()
+            .position(|uid| *uid != 0 && *uid == widget_action.widget_uid.0)
+        {
+            self.builder_row_action(cx, widget_action, index);
+        }
+        // A press on a settings row's lock, on whichever of its two
+        // faces was up: both say the same thing, which is to turn this
+        // row's lock over. Nothing is installed -- a lock changes no
+        // value, it changes what the NEXT die or palette is allowed to
+        // do to one.
+        if let Some(index) = self
+            .tb_lock_uids
+            .iter()
+            .position(|faces| faces.iter().any(|uid| *uid != 0 && *uid == widget_action.widget_uid.0))
+        {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.tb_locks[index] = !self.tb_locks[index];
+                self.redraw_sidebar(cx);
+            }
+        }
+    }
+
+    /// Clicks, hovers and drags on the Tree tab's nodes.
+    #[inline(never)]
+    fn tree_node_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        match widget_action.cast::<FileTreeAction>() {
+            FileTreeAction::FileClicked(id) | FileTreeAction::FolderClicked(id) => {
+                // Tree node click: pin that widget, exactly like a
+                // body pick (drives 2D outline AND the 3D view).
+                let target = id.0;
+                // ...and put it ON SCREEN first. Selecting something
+                // behind an unselected tab or a closed fold outlines
+                // nothing and fills the panel with a widget nobody
+                // can see.
+                reveal_widget(cx, target);
+                let widget = cx.widget_tree().widget(WidgetUid(target));
+                if widget.try_widget_uid().is_some() {
+                    let rect = widget.area().clipped_rect_union(cx);
+                    let ids = cx.widget_tree().path_to(WidgetUid(target));
+                    let path = ids
+                        .iter()
+                        .map(|id| live_id_token(*id))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let ty = widget
+                        .widget_type_id()
+                        .and_then(|type_id| {
+                            widget_type_names(cx).get(&type_id).copied()
+                        })
+                        .map(live_id_token)
+                        .unwrap_or_else(|| "-".to_string());
+                    session().lock().unwrap().pinned = Some(TweakPick {
+                        uid: target,
+                        path,
+                        ty,
+                        rect,
+                        window_id: self.my_window.unwrap_or(0),
+                        band: None,
+                        level: 0,
+                    });
+                    self.rows_uid = 0;
+                    self.redraw_overlay(cx);
+                    self.redraw_sidebar(cx);
+                }
+            }
+            FileTreeAction::NodeHovered(id) => {
+                // Tree hover: outline that widget in the body/3D.
+                let widget = cx.widget_tree().widget(WidgetUid(id.0));
+                if widget.try_widget_uid().is_some() {
+                    let rect = widget.area().clipped_rect_union(cx);
+                    if rect.size.x > 0.0 {
+                        session().lock().unwrap().hover = Some(TweakPick {
+                            uid: id.0,
+                            path: String::new(),
+                            ty: String::new(),
+                            rect,
+                            window_id: self.my_window.unwrap_or(0),
+                            band: None,
+                            level: 0,
+                        });
+                        self.tree_hover_active = true;
+                        self.redraw_overlay(cx);
+                    }
+                }
+            }
+            FileTreeAction::NodeHoverEnded(_) => {
+                if self.tree_hover_active {
+                    self.tree_hover_active = false;
+                    session().lock().unwrap().hover = None;
+                    self.redraw_overlay(cx);
+                }
+            }
+            FileTreeAction::ShouldFileStartDrag(id) => {
+                // With a design session open a row can be dragged to
+                // another place in the tree: the drop moves the
+                // widget's literal in the source.
+                if self.design.is_some() {
+                    self.tree_drag = true;
+                    if let Some(tree) = self.tree_widget() {
+                        if let Some(mut tree) = tree.borrow_mut::<FileTree>() {
+                            tree.start_dragging_file_node(
+                                cx,
+                                id,
+                                vec![DragItem::String {
+                                    value: "design-node".to_string(),
+                                    internal_id: Some(id),
+                                }],
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The filter row: select, exploded view, search and its walk.
+    #[inline(never)]
+    fn filter_row_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction) {
+        if self.select_uid != 0 && widget_action.widget_uid.0 == self.select_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                let locked = {
+                    let mut s = session().lock().unwrap();
+                    s.selection_locked = !s.selection_locked;
+                    // Nothing is under the pointer as far as the overlay
+                    // is concerned any more; a stale hover outline would
+                    // sit there until something else redrew it away.
+                    s.hover = None;
+                    s.selection_locked
+                };
+                log!(
+                    "TWEAK select {}",
+                    if locked { "off - selection locked, mouse to the app" } else { "on" }
+                );
+                self.redraw_sidebar(cx);
+                self.redraw_overlay(cx);
+            }
+        }
+        if self.sploded_uid != 0 && widget_action.widget_uid.0 == self.sploded_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                // The 2.5D exploded z-layer view. Inspection-only while
+                // up (input belongs to the mode): exit with Escape or this button.
+                cx.sploded_toggle();
+                // The toggle is deferred to the next event; read the
+                // state it WILL have, not the one it still has.
+                self.sploded_armed = cx.sploded_will_be_active();
+                log!("TWEAK sploded view {}", if self.sploded_armed { "ON" } else { "off" });
+            }
+        }
+        if self.find_uid != 0 && widget_action.widget_uid.0 == self.find_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.search_mode = !self.search_mode;
+                self.search_hit = 0;
+                log!("TWEAK filter box {}", if self.search_mode { "searches" } else { "filters" });
+                if self.search_mode {
+                    self.scroll_to_hit(cx);
+                }
+                self.redraw_sidebar(cx);
+            }
+        }
+        if self.prev_uid != 0 && widget_action.widget_uid.0 == self.prev_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.search_step(cx, -1);
+            }
+        }
+        if self.next_uid != 0 && widget_action.widget_uid.0 == self.next_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.search_step(cx, 1);
+            }
+        }
+        if self.search_uid != 0 && widget_action.widget_uid.0 == self.search_uid {
+            match widget_action.cast::<TextInputAction>() {
+                TextInputAction::Changed(text) => {
+                    self.filter = text.to_lowercase();
+                    self.search_hit = 0;
+                    if self.search_mode {
+                        self.scroll_to_hit(cx);
+                    }
+                    self.redraw_sidebar(cx);
+                }
+                // Enter walks the hits, like the arrows.
+                TextInputAction::Returned(_, modifiers) if self.search_mode => {
+                    self.search_step(cx, if modifiers.shift { -1 } else { 1 });
+                }
+                TextInputAction::Escaped => {
+                    self.filter.clear();
+                    if let Some(sidebar) = self.sidebar.as_ref() {
+                        sidebar
+                            .child(id!(filter_row))
+                            .child(id!(search))
+                            .child(id!(input))
+                            .set_text(cx, "");
+                    }
+                    cx.set_key_focus(Area::Empty);
+                    self.redraw_sidebar(cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The panel's own buttons (scope, view, prompt). True when `widget_action` was one
+    /// that no property row can also answer.
+    #[inline(never)]
+    fn panel_button_action(&mut self, cx: &mut Cx, widget_action: &WidgetAction, out: &mut SidebarEdits) -> bool {
+        let action_uid = widget_action.widget_uid.0;
+        if self.shader_src_uid != 0 && action_uid == self.shader_src_uid {
+            // The editor only reports document changes: live code
+            // settles 200ms after the last keystroke.
+            self.live_timer = cx.start_timeout(0.2);
+            return true;
+        }
+        if action_uid != 0 && action_uid == self.scope_isolated_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                let confined = {
+                    let mut s = session().lock().unwrap();
+                    s.scope_unconfined = !s.scope_unconfined;
+                    !s.scope_unconfined
+                };
+                log!(
+                    "TWEAK scope isolated {}",
+                    if confined { "on: all stays inside the isolated branch" } else { "off: all reaches the whole app" }
+                );
+                self.redraw_sidebar(cx);
+            }
+        }
+        if action_uid != 0 && (action_uid == self.scope_this_uid || action_uid == self.scope_all_uid) {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                let all = action_uid == self.scope_all_uid;
+                session().lock().unwrap().scope_all = all;
+                log!("TWEAK scope {}", if all { "all — every widget of the type" } else { "this — specialise this instance" });
+                self.rows_uid = 0;
+                self.redraw_sidebar(cx);
+            }
+            return true;
+        }
+        if let Some((index, name)) = self.rows.iter().enumerate().find_map(|(i, b)| {
+            if b.theme_uid != 0 && b.theme_uid == action_uid {
+                b.theme_match.clone().map(|n| (i, n))
+            } else {
+                None
+            }
+        }) {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                out.edits.push(SidebarEdit::Apply(format!("{}: theme.{}", self.rows[index].prop, name)));
+            }
+            return true;
+        }
+        if self.states_pause_uid != 0 && action_uid == self.states_pause_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.states_paused = !self.states_paused;
+                if !self.states_paused {
+                    self.states_frame = cx.new_next_frame();
+                }
+                self.redraw_sidebar(cx);
+            }
+            return true;
+        }
+        // Center and Zoom act on the isolated branch. Without one the
+        // controls are off; an action that still arrives (a remote edit
+        // by uid) is dropped the same way.
+        if self.view_center_uid != 0 && action_uid == self.view_center_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                let next = self.view_state().center_toggled();
+                if next != self.view_state() {
+                    self.set_view_state(next);
+                    self.apply_view_focus(cx);
+                    self.redraw_sidebar(cx);
+                }
+            }
+            return true;
+        }
+        if self.view_zoom_uid != 0 && action_uid == self.view_zoom_uid {
+            if let FabValueInputAction::Changed(v) =
+                widget_action.cast::<FabValueInputAction>()
+            {
+                let next = self.view_state().zoom_set(v as f32);
+                if next != self.view_state() {
+                    self.set_view_state(next);
+                    self.apply_view_focus(cx);
+                }
+            }
+            return true;
+        }
+        if self.tree_isolate_uid != 0 && action_uid == self.tree_isolate_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                if self.tree_isolate {
+                    // Off lets go, and the view rests with it: Center
+                    // off, life size — apply_view_focus below pushes it.
+                    let rested = self.view_state().rested();
+                    self.set_view_state(rested);
+                    log!("TWEAK tree isolate off");
+                } else if self.rows_uid != 0 && self.rows_uid != THEME_ROWS {
+                    // Lock onto what is selected NOW, and stay there.
+                    self.tree_isolate = true;
+                    self.isolate_uid = self.rows_uid;
+                    log!("TWEAK tree isolate on \u{2192} uid {}", self.isolate_uid);
+                } else {
+                    session().lock().unwrap().vibe_status =
+                        "select something to isolate".to_string();
+                }
+                // The tree is rebuilt from a different root, so the
+                // reveal has to run again for the new shape.
+                self.tree_scrolled_uid = 0;
+                self.apply_view_focus(cx);
+                self.redraw_sidebar(cx);
+                self.redraw_overlay(cx);
+            }
+            return true;
+        }
+        // The prompt strip's buttons and the Spec tab's cross. These sat
+        // inside the note card's action block and went out with it; the
+        // keys kept working, which is why nothing looked wrong.
+        if self.spec_clear_uid != 0 && action_uid == self.spec_clear_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.spec_clear_notes(cx);
+            }
+            return true;
+        }
+        if self.prompt_queue_uid != 0 && action_uid == self.prompt_queue_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.prompt_queue(cx);
+            }
+            return true;
+        }
+        if self.prompt_send_uid != 0 && action_uid == self.prompt_send_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.prompt_send(cx);
+            }
+            return true;
+        }
+        if self.shader_fold_uid != 0 && action_uid == self.shader_fold_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                self.shader_src_open = !self.shader_src_open;
+                self.redraw_sidebar(cx);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// A composite row's field (size, box legs, spacing, tracks): `prop` is what it edits.
+    #[inline(never)]
+    fn composite_field_action(&self, widget_action: &WidgetAction, prop: String, out: &mut SidebarEdits) {
+        match widget_action.cast::<FabValueInputAction>() {
+            FabValueInputAction::Reset => {
+                out.resets.push(prop.clone());
+                return;
+            }
+            FabValueInputAction::Changed(v) => {
+                // A Fill's weight or shrink: the whole Fill goes
+                // back, with the one field changed.
+                if let Some((axis, key)) = prop.split_once('#') {
+                    let chunk = if axis == "abs_pos" {
+                        Some(self.abs_chunk(key, v))
+                    } else if axis == "cell" {
+                        self.cell_chunk(key, &fmt_f64(v))
+                    } else {
+                        Some(self.fill_chunk(axis, key, &fmt_f64(v)))
+                    };
+                    if let Some(chunk) = chunk {
+                        out.edits.push(SidebarEdit::Apply(chunk));
+                    }
+                    return;
+                }
+                // Linked box editor: one leg drives all four.
+                let link_index = if prop.starts_with("margin.") {
+                    Some(0)
+                } else if prop.starts_with("padding.") {
+                    Some(1)
+                } else {
+                    None
+                };
+                match link_index {
+                    Some(li) if self.box_link[li] => {
+                        let base = prop.split('.').next().unwrap_or("");
+                        out.edits.push(SidebarEdit::Apply(format!(
+                            "{base}: Inset{{left: {v} top: {v} right: {v} bottom: {v}}}",
+                            v = fmt_f64(v)
+                        )));
+                    }
+                    _ => out.edits.push(SidebarEdit::Apply(format!("{prop}: {}", fmt_f64(v)))),
+                }
+                return;
+            }
+            FabValueInputAction::Ended(_) => {
+                out.edits.push(SidebarEdit::HoldOff);
+                return;
+            }
+            _ => {}
+        }
+        match widget_action.cast::<TextInputAction>() {
+            TextInputAction::Changed(text) => {
+                let text = text.trim().to_string();
+                // A size field takes a mode, points, a CSS spelling
+                // or an expression; a bound or the aspect takes the
+                // same and, emptied, clears; the chunk is the one
+                // the engine accepts for each.
+                let chunk = if prop == "width" || prop == "height" {
+                    size_chunk(&prop, &text)
+                } else if let Some((axis, key)) = prop.split_once('#') {
+                    if axis == "cell" {
+                        self.cell_chunk(key, &text)
+                    } else {
+                        (!text.is_empty()).then(|| self.fill_chunk(axis, key, &text))
+                    }
+                } else if prop == "columns" || prop == "rows" {
+                    tracks_chunk(&prop, &text)
+                } else if prop == "areas" {
+                    areas_chunk(&text)
+                } else if prop.starts_with("min_") || prop.starts_with("max_") {
+                    bound_chunk(&prop, &text)
+                } else if prop == "aspect" {
+                    aspect_chunk(&text)
+                } else if prop == "container_id" {
+                    // A name is an id; emptied, the source's own
+                    // value comes back, since an id cannot be nil.
+                    if text.is_empty() {
+                        out.resets.push(prop.clone());
+                        None
+                    } else {
+                        container_chunk(&text)
+                    }
+                } else {
+                    (!text.is_empty()).then(|| format!("{prop}: {text}"))
+                };
+                if let Some(chunk) = chunk {
+                    out.edits.push(SidebarEdit::Apply(chunk));
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    /// A property row's own field.
+    #[inline(never)]
+    fn row_field_action(&self, widget_action: &WidgetAction, index: usize, is_swatch: bool, out: &mut SidebarEdits) {
+        let binding = &self.rows[index];
+        match binding.kind {
+            // CASCADE rows are read-only labels; nothing to apply.
+            RowKind::Info => {}
+            RowKind::Num if binding.const_ref.is_some() => {
+                match widget_action.cast::<FabValueInputAction>() {
+                    FabValueInputAction::Changed(v) => out.const_edits.push((index, Some(v))),
+                    FabValueInputAction::Ended(v) => {
+                        // A typed value arrives only as Ended.
+                        if binding.value.parse::<f64>().ok() != Some(v) {
+                            out.const_edits.push((index, Some(v)));
+                        }
+                        out.edits.push(SidebarEdit::HoldOff);
+                    }
+                    FabValueInputAction::Reset => out.const_edits.push((index, None)),
+                    _ => {}
+                }
+            }
+            RowKind::Num => match widget_action.cast::<FabValueInputAction>() {
+                FabValueInputAction::Changed(v) => {
+                    out.edits.push(SidebarEdit::Apply(format!("{}: {}", binding.prop, fmt_f64(v))));
+                }
+                FabValueInputAction::Ended(_) => {
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                FabValueInputAction::Reset => {
+                    out.resets.push(binding.prop.clone());
+                }
+                _ => {}
+            },
+            RowKind::Bool => match widget_action.cast::<CheckBoxAction>() {
+                CheckBoxAction::Change(v) => {
+                    out.edits.push(SidebarEdit::Apply(format!("{}: {}", binding.prop, v)));
+                }
+                _ => {}
+            },
+            RowKind::Text => match widget_action.cast::<TextInputAction>() {
+                // Text applies LIVE as you type; Enter/blur only end the
+                // interaction, Escape restores the focus-start value.
+                TextInputAction::KeyFocus => {
+                    out.edits.push(SidebarEdit::HoldOn(index));
+                }
+                TextInputAction::Changed(text) => {
+                    let value = if binding.quoted {
+                        format!("{text:?}")
+                    } else {
+                        text.trim().to_string()
+                    };
+                    if !value.is_empty() {
+                        out.edits.push(SidebarEdit::Apply(format!("{}: {}", binding.prop, value)));
+                    }
+                }
+                TextInputAction::Returned(..) | TextInputAction::KeyFocusLost => {
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                TextInputAction::Escaped => {
+                    if let Some((row, origin)) = self.text_edit_origin.clone() {
+                        if row == index {
+                            out.edits.push(SidebarEdit::Revert(index, origin));
+                        }
+                    }
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                _ => {}
+            },
+            RowKind::Color if !is_swatch => match widget_action.cast::<TextInputAction>() {
+                // The hex box: live-apply only when the text parses;
+                // Enter/blur accept, invalid input reverts.
+                TextInputAction::KeyFocus => {
+                    out.edits.push(SidebarEdit::HoldOn(index));
+                }
+                TextInputAction::Changed(text) => {
+                    if let Some((rgba, had_alpha)) = parse_hex(&text) {
+                        let hex = format_hex(rgba, had_alpha || true);
+                        out.edits.push(SidebarEdit::Apply(format!("{}: {}", binding.prop, hex)));
+                    }
+                }
+                TextInputAction::Returned(text, _) => {
+                    match parse_hex(&text) {
+                        Some((rgba, _)) => {
+                            let hex = format_hex(rgba, true);
+                            out.edits.push(SidebarEdit::Apply(format!("{}: {}", binding.prop, hex)));
+                        }
+                        None => {
+                            // Invalid: revert the field to the current value.
+                            out.edits.push(SidebarEdit::Revert(index, binding.value.clone()));
+                        }
+                    }
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                TextInputAction::KeyFocusLost => {
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                TextInputAction::Escaped => {
+                    out.edits.push(SidebarEdit::Revert(index, binding.value.clone()));
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                _ => {}
+            },
+            RowKind::Color => match widget_action.cast::<FabColorPickAction>() {
+                FabColorPickAction::Changed(v) => {
+                    let hex = format_hex([v.x, v.y, v.z, v.w], true);
+                    out.edits.push(SidebarEdit::Apply(format!("{}: {}", binding.prop, hex)));
+                }
+                FabColorPickAction::Opened => {
+                    out.edits.push(SidebarEdit::HoldOn(index));
+                    out.edits.push(SidebarEdit::Palette(binding.swatch_uid));
+                }
+                FabColorPickAction::Closed => {
+                    out.edits.push(SidebarEdit::HoldOff);
+                }
+                FabColorPickAction::Eyedropper => {
+                    out.edits.push(SidebarEdit::HoldOff);
+                    out.edits.push(SidebarEdit::Eyedrop(binding.prop.clone()));
+                }
+                FabColorPickAction::PaletteHover(name) => {
+                    out.edits.push(SidebarEdit::PulseName(name));
+                }
+                FabColorPickAction::PalettePick(name) => {
+                    // Bind by reference: the ledger says `theme.color_x`.
+                    out.edits.push(SidebarEdit::HoldOff);
+                    out.edits.push(SidebarEdit::PulseName(None));
+                    out.edits.push(SidebarEdit::Apply(format!("{}: theme.{name}", binding.prop)));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// Turns one action into the edits it asks for.
+    #[inline(never)]
+    fn collect_sidebar_edits(&mut self, cx: &mut Cx, widget_action: &WidgetAction, out: &mut SidebarEdits) {
+        let action_uid = widget_action.widget_uid.0;
+        if self.panel_button_action(cx, widget_action, out) {
+            return;
+        }
+        // Composite-row fields (size pair, box legs, spacing, align
+        // dots, link toggles) are not rows; resolve them first.
+        if let Some((_, prop)) = self
+            .composite_fields
+            .iter()
+            .find(|(uid, _)| *uid == action_uid)
+            .cloned()
+        {
+            self.composite_field_action(widget_action, prop, out);
+            return;
+        }
+        if let Some((_, chunk)) = self
+            .composite_clicks
+            .iter()
+            .find(|(uid, _)| *uid == action_uid)
+            .cloned()
+        {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                out.edits.push(SidebarEdit::Apply(chunk));
+            }
+            return;
+        }
+        if self.abs_uid != 0 && action_uid == self.abs_uid {
+            if let CheckBoxAction::Change(on) = widget_action.cast::<CheckBoxAction>() {
+                out.edits.push(SidebarEdit::Apply(
+                    if on { "abs_pos: vec2(0, 0)" } else { "abs_pos: nil" }.to_string(),
+                ));
+            }
+            return;
+        }
+        if self.dock_uid != 0 && action_uid == self.dock_uid {
+            if let CheckBoxAction::Change(on) = widget_action.cast::<CheckBoxAction>() {
+                self.request_dock(cx, on);
+            }
+            return;
+        }
+        if self.convert_uid != 0 && action_uid == self.convert_uid {
+            if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
+                let ty = session().lock().unwrap().pinned.as_ref().map(|s| s.ty.clone());
+                let to = if ty.as_deref() == Some("Grid") { "flex" } else { "grid" };
+                self.request_convert(cx, to);
+            }
+            return;
+        }
+        if let Some(link_index) = self.box_link_uids.iter().position(|uid| *uid == action_uid)
+        {
+            if let CheckBoxAction::Change(v) = widget_action.cast::<CheckBoxAction>() {
+                self.box_link[link_index] = v;
+            }
+            return;
+        }
+        // A structured value's component field (vec x/y, inset leg,
+        // metric): apply the whole value (vec) or the touched dotted
+        // sub-key (inset/metrics), which the grammar accepts.
+        if let Some((index, comp)) = self.rows.iter().enumerate().find_map(|(i, b)| {
+            b.comp_uids
+                .iter()
+                .position(|u| *u == action_uid)
+                .map(|c| (i, c % comp_count(b.struct_kind)))
+        }) {
+            self.doc_row = Some(index);
+            match widget_action.cast::<FabValueInputAction>() {
+                FabValueInputAction::Changed(v) => {
+                    if let Some(chunk) = self.struct_component_chunk(index, comp, v) {
+                        out.edits.push(SidebarEdit::Apply(chunk));
+                    }
+                }
+                FabValueInputAction::Ended(_) => out.edits.push(SidebarEdit::HoldOff),
+                _ => {}
+            }
+            return;
+        }
+        let Some((index, is_swatch)) = self
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, b)| {
+                (b.field_uid != 0 && b.field_uid == action_uid)
+                    || (b.swatch_uid != 0 && b.swatch_uid == action_uid)
+                    || b.alt_uids.iter().any(|(u, _)| *u == action_uid)
+            })
+            .map(|(i, b)| {
+                let is_swatch = (b.swatch_uid != 0 && b.swatch_uid == action_uid)
+                    || b.alt_uids.iter().any(|(u, s)| *u == action_uid && *s);
+                (i, is_swatch)
+            })
+        else {
+            return;
+        };
+        self.doc_row = Some(index);
+        self.row_field_action(widget_action, index, is_swatch, out);
+    }
+
+    /// Carries out the collected edits: resets, shader constants, then the rest.
+    #[inline(never)]
+    fn apply_sidebar_edits(&mut self, cx: &mut Cx, sel: &TweakPick, theme: bool, out: SidebarEdits) {
+        let SidebarEdits { edits, resets, const_edits } = out;
         for prop in resets {
             if theme {
                 self.theme_reset(cx, &prop);
             } else {
-                self.reset_prop(cx, &sel, &prop);
+                self.reset_prop(cx, sel, &prop);
             }
         }
         for (index, value) in const_edits {
@@ -17499,28 +17858,28 @@ impl Tweaker {
         }
         for edit in edits {
             match edit {
-                Edit::Apply(chunk) if theme => self.theme_apply_chunk(cx, &chunk),
-                Edit::Apply(chunk) => self.sidebar_apply(cx, &sel, &chunk),
-                Edit::Eyedrop(prop) => {
+                SidebarEdit::Apply(chunk) if theme => self.theme_apply_chunk(cx, &chunk),
+                SidebarEdit::Apply(chunk) => self.sidebar_apply(cx, sel, &chunk),
+                SidebarEdit::Eyedrop(prop) => {
                     log!("TWEAK eyedropper armed for {prop} — click a pixel in the app");
                     session().lock().unwrap().eyedrop = Some(prop);
                     cx.set_cursor(MouseCursor::Crosshair);
                 }
-                Edit::Palette(uid) => {
+                SidebarEdit::Palette(uid) => {
                     let entries = self.palette_entries();
                     let swatch = cx.widget_tree().widget(WidgetUid(uid));
                     if let Some(mut pick) = swatch.borrow_mut::<FabColorPick>() {
                         pick.set_palette(cx, entries);
                     };
                 }
-                Edit::PulseName(name) => {
+                SidebarEdit::PulseName(name) => {
                     let color = name.and_then(|n| {
                         self.theme_colors.iter().find(|(k, _, _)| *k == n).map(|(_, c, _)| *c)
                     });
                     self.pulse_pinned = color.is_some();
                     self.set_pulse(cx, color);
                 }
-                Edit::Revert(index, value) => {
+                SidebarEdit::Revert(index, value) => {
                     // Push the origin value back through the same path, then
                     // refresh the field itself.
                     if let Some(row) = self.rows.get(index) {
@@ -17533,14 +17892,14 @@ impl Tweaker {
                         if theme {
                             self.theme_apply_chunk(cx, &chunk);
                         } else {
-                            self.sidebar_apply(cx, &sel, &chunk);
+                            self.sidebar_apply(cx, sel, &chunk);
                         }
                     }
                     if !theme {
                         self.rows_uid = 0;
                     }
                 }
-                Edit::HoldOn(index) => {
+                SidebarEdit::HoldOn(index) => {
                     session().lock().unwrap().edit_hold = true;
                     let origin = self.rows.get(index).map(|r| r.value.clone());
                     if let Some(origin) = origin {
@@ -17548,7 +17907,7 @@ impl Tweaker {
                     }
                     self.redraw_overlay(cx);
                 }
-                Edit::HoldOff => {
+                SidebarEdit::HoldOff => {
                     let mut s = session().lock().unwrap();
                     s.edit_hold = false;
                     // Gesture boundary: the next apply starts a NEW undo
@@ -17573,7 +17932,7 @@ impl Tweaker {
                     && self.rows[*index].prop.starts_with(&format!("L{level} ")))
         });
         if let (Some(target), Some(sidebar)) = (target, self.sidebar.as_ref()) {
-            let list_ref = sidebar.child(live_id!(props_wrap)).child(live_id!(props));
+            let list_ref = sidebar.child(id!(props_wrap)).child(id!(props));
             {
                 if let Some(mut list) = list_ref.borrow_mut::<PortalList>() {
                     list.set_first_id_and_scroll(target, 0.0);
@@ -18204,10 +18563,10 @@ impl Tweaker {
     fn draw_equalizer(&mut self, cx: &mut Cx, head: &WidgetRef) {
         // Up in the picker row: the section opens below, the toggle does not
         // live in it.
-        let fold = head.child(live_id!(theme_pick_row)).child(live_id!(eq_fold));
+        let fold = head.child(id!(theme_pick_row)).child(id!(eq_fold));
         self.eq_fold_uid = fold.widget_uid().0;
         fold.set_text(cx, if self.eq_open { "- mix" } else { "+ mix" });
-        let body = head.child(live_id!(eq_body));
+        let body = head.child(id!(eq_body));
         body.set_visible(cx, self.eq_open);
         if !self.eq_open {
             // Folded, and every route into it shut with it.
@@ -18233,9 +18592,9 @@ impl Tweaker {
             }
         }
         let appearance = self.eq_lab.appearance();
-        let row = body.child(live_id!(eq_appearance_row));
-        let dark = row.child(live_id!(eq_dark));
-        let light = row.child(live_id!(eq_light));
+        let row = body.child(id!(eq_appearance_row));
+        let dark = row.child(id!(eq_dark));
+        let light = row.child(id!(eq_light));
         self.eq_dark_uid = dark.widget_uid().0;
         self.eq_light_uid = light.widget_uid().0;
         set_button_fill(cx, dark, appearance == Appearance::Dark);
@@ -18297,7 +18656,7 @@ impl Tweaker {
                 shares
             }
         };
-        let rows = body.child(live_id!(eq_rows));
+        let rows = body.child(id!(eq_rows));
         for (index, id) in EQ_ROW_IDS.iter().enumerate() {
             let row = rows.child(*id);
             let Some(((label, weight), share)) = weights.get(index).zip(shown.get(index)) else {
@@ -18307,7 +18666,7 @@ impl Tweaker {
                 continue;
             };
             row.set_visible(cx, true);
-            let slider = row.child(live_id!(eq_weight));
+            let slider = row.child(id!(eq_weight));
             self.eq_row_uids[index] = slider.widget_uid().0;
             let slider = slider.as_fab_slider();
             slider.set_label(cx, label);
@@ -18316,9 +18675,9 @@ impl Tweaker {
             // about its own pointer would show a share it no longer has.
             slider.set_value_and_readout(cx, *weight, *share);
         }
-        let row = body.child(live_id!(eq_appearance_row));
-        let absolute = row.child(live_id!(eq_absolute));
-        let relative = row.child(live_id!(eq_relative));
+        let row = body.child(id!(eq_appearance_row));
+        let absolute = row.child(id!(eq_absolute));
+        let relative = row.child(id!(eq_relative));
         self.eq_absolute_uid = absolute.widget_uid().0;
         self.eq_relative_uid = relative.widget_uid().0;
         set_button_fill(cx, absolute, mode == WeightMode::Absolute);
@@ -18326,9 +18685,9 @@ impl Tweaker {
         // Sharing the row and taking no fill from it. The rungs are lit to
         // say which one you are in; the surprise leaves you in neither, so
         // there is nothing for it to light and it is never offered.
-        self.eq_random_uid = row.child(live_id!(eq_random)).widget_uid().0;
+        self.eq_random_uid = row.child(id!(eq_random)).widget_uid().0;
         let reading = self.eq_reading.clone();
-        body.child(live_id!(eq_read)).set_text(cx, &reading);
+        body.child(id!(eq_read)).set_text(cx, &reading);
     }
 
     /// Open or close the mix section.
@@ -18696,10 +19055,10 @@ impl Tweaker {
     /// colour the theme is no longer built from is the lie the swatch row
     /// used to tell.
     fn draw_theme_builder(&mut self, cx: &mut Cx, head: &WidgetRef) {
-        let fold = head.child(live_id!(theme_pick_row)).child(live_id!(tb_fold));
+        let fold = head.child(id!(theme_pick_row)).child(id!(tb_fold));
         self.tb_fold_uid = fold.widget_uid().0;
         fold.set_text(cx, if self.tb_open { "- build" } else { "+ build" });
-        let body = head.child(live_id!(tb_body));
+        let body = head.child(id!(tb_body));
         body.set_visible(cx, self.tb_open);
         if !self.tb_open {
             // Folded, and every route into it shut with it.
@@ -18720,23 +19079,23 @@ impl Tweaker {
         let palette = params.palette();
         let count = params.color_count;
         // How many colours, each rung lit for the count in force.
-        let count_row = body.child(live_id!(tb_count_row));
-        count_row.child(live_id!(tb_count_name)).set_text(cx, TB_COUNT_HEADER);
+        let count_row = body.child(id!(tb_count_row));
+        count_row.child(id!(tb_count_name)).set_text(cx, TB_COUNT_HEADER);
         for (at, id) in TB_COUNT_IDS.iter().enumerate() {
             let rung = count_row.child(*id);
             self.tb_count_uids[at] = rung.widget_uid().0;
             set_button_fill(cx, rung, COLOR_COUNTS[at] == count);
         }
         // The switch and the die, at the end of the same row.
-        count_row.child(live_id!(tb_adjust_name)).set_text(cx, TB_ADJUST_HEADER);
-        let adjust = count_row.child(live_id!(tb_adjust));
+        count_row.child(id!(tb_adjust_name)).set_text(cx, TB_ADJUST_HEADER);
+        let adjust = count_row.child(id!(tb_adjust));
         self.tb_adjust_uid = adjust.widget_uid().0;
         if let Some(mut check) = adjust.borrow_mut::<CheckBox>() {
             check.set_active(cx, self.tb_adjust, Animate::No);
         }
-        count_row.child(live_id!(tb_roll_name)).set_text(cx, TB_ROLL_HEADER);
-        self.tb_random_uid = count_row.child(live_id!(tb_random)).widget_uid().0;
-        let seed_row = body.child(live_id!(tb_seed_row));
+        count_row.child(id!(tb_roll_name)).set_text(cx, TB_ROLL_HEADER);
+        self.tb_random_uid = count_row.child(id!(tb_random)).widget_uid().0;
+        let seed_row = body.child(id!(tb_seed_row));
         let seed = self.tb_row_seed();
         let opened = self.tb_color_opened;
         for (which, id) in TB_COLOR_IDS.iter().enumerate() {
@@ -18748,7 +19107,7 @@ impl Tweaker {
             column.set_visible(cx, shown);
             if !shown {
                 self.tb_color_uids[which] = 0;
-                if let Some(mut pick) = column.child(live_id!(tb_color)).borrow_mut::<FabColorPick>() {
+                if let Some(mut pick) = column.child(id!(tb_color)).borrow_mut::<FabColorPick>() {
                     if pick.is_open() {
                         pick.close_popover(cx, false);
                     }
@@ -18758,7 +19117,7 @@ impl Tweaker {
             // The header, and which colour the chips below follow: the seed
             // slot's name in the brighter of the panel's two label greys and
             // the other three in the dimmer one. Nothing else says it.
-            let name = column.child(live_id!(tb_color_name));
+            let name = column.child(id!(tb_color_name));
             name.set_text(cx, TB_COLOR_NAMES[which]);
             if let Some(mut label) = name.borrow_mut::<Label>() {
                 label.draw_text.color = if seed.is_some_and(|slot| slot.index() == which) {
@@ -18767,7 +19126,7 @@ impl Tweaker {
                     TB_NAME_PLAIN
                 };
             }
-            let control = column.child(live_id!(tb_color));
+            let control = column.child(id!(tb_color));
             self.tb_color_uids[which] = control.widget_uid().0;
             if let Some(mut pick) = control.borrow_mut::<FabColorPick>() {
                 // One popover at a time. The press that opened another one
@@ -18794,7 +19153,7 @@ impl Tweaker {
             };
         }
         self.draw_the_suggestion_strip(cx, &body);
-        let rows = body.child(live_id!(tb_rows));
+        let rows = body.child(id!(tb_rows));
         for (index, which) in BuildRow::ALL.iter().enumerate() {
             let slider = rows.child(which.line()).child(which.slot());
             self.tb_row_uids[index] = slider.widget_uid().0;
@@ -18812,9 +19171,9 @@ impl Tweaker {
         // The text colour picker, written when its uid is new or when the
         // count whose slots it lists has moved, exactly as the seed picker's
         // entries are and for the same reason: `set_labels` redraws.
-        let color_row = rows.child(live_id!(tb_text_color_row));
-        color_row.child(live_id!(tb_text_color_name)).set_text(cx, TB_TEXT_COLOR_HEADER);
-        let text_pick = color_row.child(live_id!(tb_text_color));
+        let color_row = rows.child(id!(tb_text_color_row));
+        color_row.child(id!(tb_text_color_name)).set_text(cx, TB_TEXT_COLOR_HEADER);
+        let text_pick = color_row.child(id!(tb_text_color));
         let text_uid = text_pick.widget_uid().0;
         if text_uid != self.tb_text_color_uid || self.tb_text_labels_for != count {
             text_pick.as_drop_down().set_labels(cx, tb_text_labels(count));
@@ -18842,7 +19201,7 @@ impl Tweaker {
             }
         }
         let reading = self.tb_reading.clone();
-        body.child(live_id!(tb_read)).set_text(cx, &reading);
+        body.child(id!(tb_read)).set_text(cx, &reading);
     }
 
     /// Every route into the section shut, for the two doors that leave it
@@ -18910,8 +19269,8 @@ impl Tweaker {
     /// that can be pressed and does nothing teaches the hand that the row is
     /// stuck rather than that it is at its end.
     fn draw_the_suggestion_strip(&mut self, cx: &mut Cx, body: &WidgetRef) {
-        let strip = body.child(live_id!(tb_strip));
-        let carousel = strip.child(live_id!(tb_carousel));
+        let strip = body.child(id!(tb_strip));
+        let carousel = strip.child(id!(tb_carousel));
         let shown = self.tb_row_seed().is_some();
         // Both, and not the row alone: the row is what holds the chips, and
         // the strip is what would keep its line of the layout open.
@@ -18955,8 +19314,8 @@ impl Tweaker {
         let (at_start, at_end) = carousel
             .borrow::<FabPaletteCarousel>()
             .map_or((true, true), |row| (row.at_start(), row.at_end()));
-        let prev = strip.child(live_id!(tb_strip_prev));
-        let next = strip.child(live_id!(tb_strip_next));
+        let prev = strip.child(id!(tb_strip_prev));
+        let next = strip.child(id!(tb_strip_next));
         set_button_live(cx, &prev, !at_start);
         set_button_live(cx, &next, !at_end);
         self.tb_strip_prev_uid = prev.widget_uid().0;
@@ -18968,10 +19327,10 @@ impl Tweaker {
     fn tb_carousel_ref(&self) -> WidgetRef {
         self.sidebar.as_ref().map_or_else(WidgetRef::empty, |sidebar| {
             sidebar
-                .child(live_id!(theme_head))
-                .child(live_id!(tb_body))
-                .child(live_id!(tb_strip))
-                .child(live_id!(tb_carousel))
+                .child(id!(theme_head))
+                .child(id!(tb_body))
+                .child(id!(tb_strip))
+                .child(id!(tb_carousel))
         })
     }
 
@@ -19000,7 +19359,7 @@ impl Tweaker {
         if !self.tb_open {
             return None;
         }
-        let body = sidebar.child(live_id!(theme_head)).child(live_id!(tb_body));
+        let body = sidebar.child(id!(theme_head)).child(id!(tb_body));
         for (index, which) in BuildLock::ALL.iter().enumerate() {
             let locked = self.tb_locks[index];
             let face = which.lock_in(&body).child(TB_LOCK_FACES[usize::from(locked)]);
@@ -19020,10 +19379,10 @@ impl Tweaker {
             return None;
         }
         let carousel = sidebar
-            .child(live_id!(theme_head))
-            .child(live_id!(tb_body))
-            .child(live_id!(tb_strip))
-            .child(live_id!(tb_carousel));
+            .child(id!(theme_head))
+            .child(id!(tb_body))
+            .child(id!(tb_strip))
+            .child(id!(tb_carousel));
         let row = carousel.borrow::<FabPaletteCarousel>()?;
         let (index, rect) = row.chip_at(cx, abs)?;
         let offer = self.tb_suggestions.get(index)?;
@@ -20200,8 +20559,8 @@ impl Tweaker {
     fn footer_path_hit(&self, cx: &Cx, abs: Vec2d) -> bool {
         let Some(sidebar) = self.sidebar.as_ref() else { return false };
         let rect = sidebar
-            .child(live_id!(ident_footer))
-            .child(live_id!(path_row))
+            .child(id!(ident_footer))
+            .child(id!(path_row))
             .area()
             .clipped_rect(cx);
         rect.size.y > 0.0 && rect.contains(abs)
@@ -20575,7 +20934,7 @@ impl Tweaker {
             .iter()
             .find(|v| {
                 v.item
-                    .child(live_id!(swatch))
+                    .child(id!(swatch))
                     .borrow::<FabColorPick>()
                     .is_some_and(|p| p.is_open())
             })
@@ -20603,8 +20962,8 @@ impl Tweaker {
         let Some(sidebar) = self.sidebar.clone() else {
             return Vec::new();
         };
-        let row = sidebar.child(live_id!(theme_head)).child(live_id!(tb_body)).child(live_id!(tb_seed_row));
-        TB_COLOR_IDS.iter().map(|id| row.child(*id).child(live_id!(tb_color))).collect()
+        let row = sidebar.child(id!(theme_head)).child(id!(tb_body)).child(id!(tb_seed_row));
+        TB_COLOR_IDS.iter().map(|id| row.child(*id).child(id!(tb_color))).collect()
     }
 
     /// What a colour carried from square `from` would do if let go at `at`:
@@ -20613,7 +20972,7 @@ impl Tweaker {
     /// Over the squares shown only: `from` is the carried square's slot, and
     /// the drop that comes back counts along the squares the count shows.
     fn tb_drop_at(&self, cx: &Cx, from: usize, at: DVec2) -> Option<TbDrop> {
-        let row = self.sidebar.as_ref()?.child(live_id!(theme_head)).child(live_id!(tb_body)).child(live_id!(tb_seed_row));
+        let row = self.sidebar.as_ref()?.child(id!(theme_head)).child(id!(tb_body)).child(id!(tb_seed_row));
         let shown = tb_shown_slots(self.tb_builder.params().color_count);
         let from = shown.iter().position(|slot| *slot == from)?;
         let controls = self.tb_color_controls();
@@ -20625,7 +20984,7 @@ impl Tweaker {
         // aims at: the column under a name is that square's.
         let top = shown
             .iter()
-            .map(|slot| row.child(TB_COLOR_IDS[*slot]).child(live_id!(tb_color_name)).area().rect(cx))
+            .map(|slot| row.child(TB_COLOR_IDS[*slot]).child(id!(tb_color_name)).area().rect(cx))
             .filter(|name| name.size.y > 0.0)
             .map(|name| name.pos.y)
             .fold(squares[0].pos.y, f64::min);
@@ -20883,14 +21242,14 @@ impl Widget for Tweaker {
         // slots hold the drawn values (mid-draw they answer zero).
         if tweak_is_on() {
             if let Some(sidebar) = self.sidebar.clone() {
-                let col_rect = sidebar.child(live_id!(shader_col)).area().rect(cx);
+                let col_rect = sidebar.child(id!(shader_col)).area().rect(cx);
                 if col_rect.size.y > 0.0 {
                     self.swatch_clip = Some(col_rect);
                 }
-                let wrap = sidebar.child(live_id!(props_wrap));
+                let wrap = sidebar.child(id!(props_wrap));
                 let wrap_rect = wrap.area().rect(cx);
                 if wrap_rect.size.y > 0.0 {
-                    let scope = wrap.child(live_id!(scope_row)).area().rect(cx);
+                    let scope = wrap.child(id!(scope_row)).area().rect(cx);
                     let top = if scope.size.y > 0.0 { scope.pos.y + scope.size.y } else { wrap_rect.pos.y };
                     self.props_viewport = Some(Rect {
                         pos: dvec2(wrap_rect.pos.x, top),
@@ -21197,9 +21556,9 @@ impl Widget for Tweaker {
                     .sidebar
                     .as_ref()
                     .map(|s| {
-                        s.child(live_id!(shader_col))
-                            .child(live_id!(src_scroll))
-                            .child(live_id!(shader_src))
+                        s.child(id!(shader_col))
+                            .child(id!(src_scroll))
+                            .child(id!(shader_src))
                             .text()
                     })
                     .unwrap_or_default();
@@ -21901,7 +22260,7 @@ impl Widget for Tweaker {
             self.ensure_spread_ui(cx);
             let ui = self.spread_ui.as_ref().unwrap().clone();
             {
-                let field = ui.child(live_id!(value));
+                let field = ui.child(id!(value));
                 let live = cx.sploded_spread() as f64;
                 if field.area() == Area::Empty || !cx.has_key_focus(field.area()) {
                     if let Some(mut field) = field.borrow_mut::<FabValueInput>() {
@@ -21951,7 +22310,7 @@ impl Widget for Tweaker {
             let field = self
                 .sidebar
                 .as_ref()
-                .map(|s| s.child(live_id!(prompt_row)).child(live_id!(prompt_field)));
+                .map(|s| s.child(id!(prompt_row)).child(id!(prompt_field)));
             if let Some(area) = field.map(|f| f.area()).filter(|a| *a != Area::Empty) {
                 self.prompt_focus_pending = false;
                 cx.set_key_focus(area);
@@ -22774,7 +23133,7 @@ impl Tweaker {
     /// The Tree tab's FileTree widget, once the sidebar is built.
     fn tree_widget(&self) -> Option<WidgetRef> {
         let sidebar = self.sidebar.as_ref()?;
-        let tree = sidebar.child(live_id!(tree_wrap)).child(live_id!(tree));
+        let tree = sidebar.child(id!(tree_wrap)).child(id!(tree));
         (!tree.is_empty()).then_some(tree)
     }
 
@@ -22855,7 +23214,7 @@ impl Tweaker {
         if self.panel_tab != PanelTab::Tree {
             return;
         }
-        let tree = sidebar.child(live_id!(tree_wrap)).child(live_id!(tree));
+        let tree = sidebar.child(id!(tree_wrap)).child(id!(tree));
         let Some(rect) = tree.borrow::<FileTree>().and_then(|t| t.node_rect(cx, LiveId(uid))) else {
             return;
         };
@@ -22883,17 +23242,17 @@ impl Tweaker {
     /// and the patch pane when the edits changed.
     fn draw_build_head(&mut self, cx: &mut Cx2d, sidebar: &WidgetRef) {
         use crate::designer::Place;
-        let wrap = sidebar.child(live_id!(build_wrap));
-        let head = wrap.child(live_id!(build_head));
+        let wrap = sidebar.child(id!(build_wrap));
+        let head = wrap.child(id!(build_head));
         let on = self.design.is_some();
-        let design = head.child(live_id!(design));
+        let design = head.child(id!(design));
         design.set_text(cx, if on { "Stop" } else { "Design" });
         set_button_fill(cx, design, on);
-        let place_row = wrap.child(live_id!(place_row));
+        let place_row = wrap.child(id!(place_row));
         for (id, place) in [
-            (live_id!(place_before), Place::Before),
-            (live_id!(place_inside), Place::Inside),
-            (live_id!(place_after), Place::After),
+            (id!(place_before), Place::Before),
+            (id!(place_inside), Place::Inside),
+            (id!(place_after), Place::After),
         ] {
             set_button_fill(cx, place_row.child(id), self.design_place == place);
         }
@@ -22905,7 +23264,7 @@ impl Tweaker {
             }
             None => self.design_msg.clone(),
         };
-        wrap.child(live_id!(build_status)).set_text(cx, &status);
+        wrap.child(id!(build_status)).set_text(cx, &status);
         let shown = self.design.as_ref().map_or(0, |s| s.doc().hunks().len());
         if self.design_patch_shown != shown {
             let diff = self
@@ -22914,7 +23273,7 @@ impl Tweaker {
                 .filter(|s| s.doc().is_dirty())
                 .map(|s| s.doc().unified_diff())
                 .unwrap_or_default();
-            wrap.child(live_id!(patch_text)).set_text(cx, &diff);
+            wrap.child(id!(patch_text)).set_text(cx, &diff);
             self.design_patch_shown = shown;
         }
     }
@@ -22972,7 +23331,7 @@ impl Tweaker {
             };
             match row {
                 Row::Head(group, count, open) => {
-                    let item = list.item(cx, entry_id, live_id!(PaletteHead));
+                    let item = list.item(cx, entry_id, id!(PaletteHead));
                     if item.is_empty() {
                         continue;
                     }
@@ -22986,15 +23345,15 @@ impl Tweaker {
                     item.draw_all(cx, &mut Scope::empty());
                 }
                 Row::Entry(index) => {
-                    let item = list.item(cx, entry_id, live_id!(PaletteRow));
+                    let item = list.item(cx, entry_id, id!(PaletteRow));
                     if item.is_empty() {
                         continue;
                     }
                     let entry = &self.palette_entries[*index];
                     let starred = self.palette_starred.contains(&entry.name);
-                    let name = item.child(live_id!(name));
+                    let name = item.child(id!(name));
                     name.set_text(cx, &entry.name);
-                    let star = item.child(live_id!(star));
+                    let star = item.child(id!(star));
                     star.set_text(cx, if starred { "\u{2605}" } else { "\u{2606}" });
                     self.palette_visible.push((name.widget_uid().0, *index));
                     self.palette_stars.push((star.widget_uid().0, *index));

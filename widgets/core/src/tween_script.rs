@@ -194,12 +194,12 @@ enum CbKind {
 impl CbKind {
     fn from_key(key: LiveId) -> Option<CbKind> {
         Some(match key {
-            live_id!(on_start) => CbKind::Start,
-            live_id!(on_update) => CbKind::Update,
-            live_id!(on_repeat) => CbKind::Repeat,
-            live_id!(on_complete) => CbKind::Complete,
-            live_id!(on_reverse_complete) => CbKind::ReverseComplete,
-            live_id!(on_interrupt) => CbKind::Interrupt,
+            id!(on_start) => CbKind::Start,
+            id!(on_update) => CbKind::Update,
+            id!(on_repeat) => CbKind::Repeat,
+            id!(on_complete) => CbKind::Complete,
+            id!(on_reverse_complete) => CbKind::ReverseComplete,
+            id!(on_interrupt) => CbKind::Interrupt,
             _ => return None,
         })
     }
@@ -1067,7 +1067,7 @@ fn parse_ease(vm: &mut ScriptVm, v: ScriptValue) -> Parse<Easing> {
 fn parse_stagger(vm: &mut ScriptVm, v: ScriptValue) -> Parse<Stagger> {
     // A negative each (or amount) staggers from the end, as in GSAP.
     if v.as_number().is_some() {
-        return Ok(Stagger::each(number(v, live_id!(stagger))?));
+        return Ok(Stagger::each(number(v, id!(stagger))?));
     }
     let Some(obj) = v.as_object() else {
         return Err(
@@ -1082,21 +1082,21 @@ fn parse_stagger(vm: &mut ScriptVm, v: ScriptValue) -> Parse<Stagger> {
     let (mut repeat, mut yoyo, mut repeat_delay) = (None, None, None);
     for (key, v) in own_entries(vm, obj) {
         match key {
-            live_id!(each) => each = Some(number(v, key)?),
-            live_id!(amount) => amount = Some(number(v, key)?),
-            live_id!(from) => from = parse_from(vm, v)?,
-            live_id!(grid) => grid = Some(pair(vm, v, "grid takes [rows, cols]")?),
-            live_id!(axis) => {
+            id!(each) => each = Some(number(v, key)?),
+            id!(amount) => amount = Some(number(v, key)?),
+            id!(from) => from = parse_from(vm, v)?,
+            id!(grid) => grid = Some(pair(vm, v, "grid takes [rows, cols]")?),
+            id!(axis) => {
                 axis = Some(match name_of(vm, v) {
-                    Some(live_id!(x)) => StaggerAxis::X,
-                    Some(live_id!(y)) => StaggerAxis::Y,
+                    Some(id!(x)) => StaggerAxis::X,
+                    Some(id!(y)) => StaggerAxis::Y,
                     _ => return Err("stagger axis takes @x or @y".into()),
                 })
             }
-            live_id!(ease) => ease = Some(parse_ease(vm, v)?),
-            live_id!(repeat) => repeat = Some(repeat_count(v, key)?),
-            live_id!(yoyo) => yoyo = Some(boolean(v, key)?),
-            live_id!(repeat_delay) => repeat_delay = Some(number(v, key)?),
+            id!(ease) => ease = Some(parse_ease(vm, v)?),
+            id!(repeat) => repeat = Some(repeat_count(v, key)?),
+            id!(yoyo) => yoyo = Some(boolean(v, key)?),
+            id!(repeat_delay) => repeat_delay = Some(number(v, key)?),
             _ => return Err(format!("stagger has no option {key}")),
         }
     }
@@ -1153,11 +1153,11 @@ fn parse_from(vm: &ScriptVm, v: ScriptValue) -> Parse<StaggerFrom> {
         return Ok(StaggerFrom::Ratio(x, y));
     }
     Ok(match name_of(vm, v) {
-        Some(live_id!(start)) => StaggerFrom::Start,
-        Some(live_id!(center)) => StaggerFrom::Center,
-        Some(live_id!(edges)) => StaggerFrom::Edges,
-        Some(live_id!(end)) => StaggerFrom::End,
-        Some(live_id!(random)) => StaggerFrom::Random(LiveId::unique().0),
+        Some(id!(start)) => StaggerFrom::Start,
+        Some(id!(center)) => StaggerFrom::Center,
+        Some(id!(edges)) => StaggerFrom::Edges,
+        Some(id!(end)) => StaggerFrom::End,
+        Some(id!(random)) => StaggerFrom::Random(LiveId::unique().0),
         _ => {
             return Err(
                 "stagger from takes @start, @center, @edges, @end, @random, an index or [x, y]"
@@ -1199,52 +1199,52 @@ fn tween_option(
         return Ok(true);
     }
     match key {
-        live_id!(duration) => o.duration = Some(number(v, key)?.max(0.0)),
-        live_id!(delay) => o.delay = Some(number(v, key)?),
-        live_id!(ease) => o.ease = Some(parse_ease(vm, v)?),
-        live_id!(ease_each) => o.ease_each = Some(parse_ease(vm, v)?),
-        live_id!(yoyo_ease) => {
+        id!(duration) => o.duration = Some(number(v, key)?.max(0.0)),
+        id!(delay) => o.delay = Some(number(v, key)?),
+        id!(ease) => o.ease = Some(parse_ease(vm, v)?),
+        id!(ease_each) => o.ease_each = Some(parse_ease(vm, v)?),
+        id!(yoyo_ease) => {
             o.yoyo_ease = Some(match v.as_bool() {
                 Some(true) => YoyoEase::Invert,
                 Some(false) => return Ok(true),
                 None => YoyoEase::Ease(parse_ease(vm, v)?),
             })
         }
-        live_id!(repeat) => o.repeat = Some(repeat_count(v, key)?),
-        live_id!(repeat_delay) => o.repeat_delay = Some(number(v, key)?),
-        live_id!(repeat_refresh) => o.repeat_refresh = Some(boolean(v, key)?),
-        live_id!(yoyo) => o.yoyo = Some(boolean(v, key)?),
-        live_id!(stagger) => o.stagger = Some(parse_stagger(vm, v)?),
-        live_id!(overwrite) => {
+        id!(repeat) => o.repeat = Some(repeat_count(v, key)?),
+        id!(repeat_delay) => o.repeat_delay = Some(number(v, key)?),
+        id!(repeat_refresh) => o.repeat_refresh = Some(boolean(v, key)?),
+        id!(yoyo) => o.yoyo = Some(boolean(v, key)?),
+        id!(stagger) => o.stagger = Some(parse_stagger(vm, v)?),
+        id!(overwrite) => {
             o.overwrite = Some(match v.as_bool() {
                 Some(true) => Overwrite::All,
                 Some(false) => Overwrite::None,
                 None => match name_of(vm, v) {
-                    Some(live_id!(auto)) => Overwrite::Auto,
-                    Some(live_id!(all)) => Overwrite::All,
-                    Some(live_id!(none)) => Overwrite::None,
+                    Some(id!(auto)) => Overwrite::Auto,
+                    Some(id!(all)) => Overwrite::All,
+                    Some(id!(none)) => Overwrite::None,
                     _ => return Err("overwrite takes true, false or @auto".into()),
                 },
             })
         }
-        live_id!(immediate_render) => o.immediate_render = Some(boolean(v, key)?),
-        live_id!(paused) => o.paused = Some(boolean(v, key)?),
-        live_id!(reversed) => o.reversed = Some(boolean(v, key)?),
-        live_id!(time_scale) => o.time_scale = Some(number(v, key)?),
-        live_id!(color_space) => {
+        id!(immediate_render) => o.immediate_render = Some(boolean(v, key)?),
+        id!(paused) => o.paused = Some(boolean(v, key)?),
+        id!(reversed) => o.reversed = Some(boolean(v, key)?),
+        id!(time_scale) => o.time_scale = Some(number(v, key)?),
+        id!(color_space) => {
             o.color_space = Some(match name_of(vm, v) {
-                Some(live_id!(srgb)) => ColorSpace::Srgb,
-                Some(live_id!(linear)) => ColorSpace::Linear,
-                Some(live_id!(hsv)) => ColorSpace::Hsv,
-                Some(live_id!(oklab)) => ColorSpace::Oklab,
-                Some(live_id!(oklch)) => ColorSpace::Oklch,
+                Some(id!(srgb)) => ColorSpace::Srgb,
+                Some(id!(linear)) => ColorSpace::Linear,
+                Some(id!(hsv)) => ColorSpace::Hsv,
+                Some(id!(oklab)) => ColorSpace::Oklab,
+                Some(id!(oklch)) => ColorSpace::Oklch,
                 _ => return Err("color_space takes @srgb, @linear, @hsv, @oklab or @oklch".into()),
             })
         }
-        live_id!(reduce) => o.reduce = Some(parse_reduce(vm, v)?),
-        live_id!(keep) => o.keep = Some(boolean(v, key)?),
-        live_id!(inherit) => o.inherit = Some(boolean(v, key)?),
-        live_id!(id) | live_id!(tag) => o.tag = parse_tag(vm, v)?,
+        id!(reduce) => o.reduce = Some(parse_reduce(vm, v)?),
+        id!(keep) => o.keep = Some(boolean(v, key)?),
+        id!(inherit) => o.inherit = Some(boolean(v, key)?),
+        id!(id) | id!(tag) => o.tag = parse_tag(vm, v)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -1252,9 +1252,9 @@ fn tween_option(
 
 fn parse_reduce(vm: &ScriptVm, v: ScriptValue) -> Parse<Reduce> {
     Ok(match name_of(vm, v) {
-        Some(live_id!(jump_to_end)) | Some(live_id!(end)) => Reduce::JumpToEnd,
-        Some(live_id!(freeze)) => Reduce::Freeze,
-        Some(live_id!(keep)) => Reduce::Keep,
+        Some(id!(jump_to_end)) | Some(id!(end)) => Reduce::JumpToEnd,
+        Some(id!(freeze)) => Reduce::Freeze,
+        Some(id!(keep)) => Reduce::Keep,
         _ => return Err("reduce takes @jump_to_end, @freeze or @keep".into()),
     })
 }
@@ -1277,7 +1277,7 @@ fn parse_tween_vars(vm: &mut ScriptVm, v: ScriptValue) -> Parse<TweenSpec> {
         return Err("vars must be an object ({duration: 0.3, x: 10.0})".into());
     };
     for (key, v) in own_entries(vm, obj) {
-        if key == live_id!(motion_path) {
+        if key == id!(motion_path) {
             spec.path = Some(parse_motion_path(vm, v)?);
             continue;
         }
@@ -1390,10 +1390,10 @@ fn parse_motion_path(vm: &mut ScriptVm, v: ScriptValue) -> Parse<PathSpec> {
         offset: [0.0; 3],
         align: PathAlign::None,
         rotate: None,
-        x: IdPath::new(&[live_id!(margin), live_id!(left)]),
-        y: IdPath::new(&[live_id!(margin), live_id!(top)]),
+        x: IdPath::new(&[id!(margin), id!(left)]),
+        y: IdPath::new(&[id!(margin), id!(top)]),
         z: None,
-        rot: IdPath::new(&[live_id!(draw_bg), live_id!(rotation)]),
+        rot: IdPath::new(&[id!(draw_bg), id!(rotation)]),
     };
     let shorthand = string_of(vm, v).is_some() || v.as_array().is_some();
     let mut path = shorthand.then_some(v);
@@ -1405,22 +1405,22 @@ fn parse_motion_path(vm: &mut ScriptVm, v: ScriptValue) -> Parse<PathSpec> {
         };
         for (key, v) in own_entries(vm, obj) {
             match key {
-                live_id!(path) => path = Some(v),
-                live_id!(type) => {
+                id!(path) => path = Some(v),
+                id!(type) => {
                     kind = Some(match name_of(vm, v) {
-                        Some(live_id!(thru)) => Kind::Thru,
-                        Some(live_id!(cubic)) => Kind::Cubic,
+                        Some(id!(thru)) => Kind::Thru,
+                        Some(id!(cubic)) => Kind::Cubic,
                         _ => return Err("motion_path type takes @thru or @cubic".into()),
                     })
                 }
-                live_id!(curviness) => curviness = Some(number(v, key)?),
-                live_id!(align) => {
+                id!(curviness) => curviness = Some(number(v, key)?),
+                id!(align) => {
                     ps.align = match v.as_bool() {
                         Some(true) => PathAlign::Start,
                         Some(false) => PathAlign::None,
                         None => match name_of(vm, v) {
-                            Some(live_id!(start)) => PathAlign::Start,
-                            Some(live_id!(none)) => PathAlign::None,
+                            Some(id!(start)) => PathAlign::Start,
+                            Some(id!(none)) => PathAlign::None,
                             _ => {
                                 return Err(
                                     "motion_path align takes @start, @none, true or false".into()
@@ -1429,7 +1429,7 @@ fn parse_motion_path(vm: &mut ScriptVm, v: ScriptValue) -> Parse<PathSpec> {
                         },
                     }
                 }
-                live_id!(auto_rotate) => {
+                id!(auto_rotate) => {
                     auto = match v.as_bool() {
                         Some(b) => b.then_some(0.0),
                         None => match v.as_number() {
@@ -1442,10 +1442,10 @@ fn parse_motion_path(vm: &mut ScriptVm, v: ScriptValue) -> Parse<PathSpec> {
                         },
                     }
                 }
-                live_id!(radians) => radians = boolean(v, key)?,
-                live_id!(start) => ps.start = number(v, key)?,
-                live_id!(end) => ps.end = number(v, key)?,
-                live_id!(offset) => {
+                id!(radians) => radians = boolean(v, key)?,
+                id!(start) => ps.start = number(v, key)?,
+                id!(end) => ps.end = number(v, key)?,
+                id!(offset) => {
                     let bad = "motion_path offset takes [dx, dy] or [dx, dy, dz]";
                     let Some(arr) = v.as_array() else {
                         return Err(bad.into());
@@ -1462,10 +1462,10 @@ fn parse_motion_path(vm: &mut ScriptVm, v: ScriptValue) -> Parse<PathSpec> {
                         }
                     }
                 }
-                live_id!(x) => ps.x = motion_key(vm, v, "x")?,
-                live_id!(y) => ps.y = motion_key(vm, v, "y")?,
-                live_id!(z) => ps.z = Some(motion_key(vm, v, "z")?),
-                live_id!(rotation) => ps.rot = motion_key(vm, v, "rotation")?,
+                id!(x) => ps.x = motion_key(vm, v, "x")?,
+                id!(y) => ps.y = motion_key(vm, v, "y")?,
+                id!(z) => ps.z = Some(motion_key(vm, v, "z")?),
+                id!(rotation) => ps.rot = motion_key(vm, v, "rotation")?,
                 _ => return Err(format!("motion_path has no option {key}")),
             }
         }
@@ -1516,7 +1516,7 @@ fn parse_timeline_vars(
             continue;
         }
         match key {
-            live_id!(defaults) => {
+            id!(defaults) => {
                 let Some(dobj) = v.as_object() else {
                     return Err("defaults takes an object of tween options".into());
                 };
@@ -1530,19 +1530,19 @@ fn parse_timeline_vars(
                 }
                 o.defaults = d;
             }
-            live_id!(delay) => o.delay = number(v, key)?,
-            live_id!(repeat) => o.repeat = repeat_count(v, key)?,
-            live_id!(repeat_delay) => o.repeat_delay = number(v, key)?,
-            live_id!(repeat_refresh) => o.repeat_refresh = boolean(v, key)?,
-            live_id!(yoyo) => o.yoyo = boolean(v, key)?,
-            live_id!(paused) => o.paused = boolean(v, key)?,
-            live_id!(reversed) => o.reversed = boolean(v, key)?,
-            live_id!(time_scale) => o.time_scale = number(v, key)?,
-            live_id!(smooth_child_timing) => o.smooth_child_timing = boolean(v, key)?,
-            live_id!(auto_remove_children) => o.auto_remove_children = boolean(v, key)?,
-            live_id!(keep) => o.keep = boolean(v, key)?,
-            live_id!(reduce) => o.reduce = parse_reduce(vm, v)?,
-            live_id!(id) | live_id!(tag) => o.tag = parse_tag(vm, v)?,
+            id!(delay) => o.delay = number(v, key)?,
+            id!(repeat) => o.repeat = repeat_count(v, key)?,
+            id!(repeat_delay) => o.repeat_delay = number(v, key)?,
+            id!(repeat_refresh) => o.repeat_refresh = boolean(v, key)?,
+            id!(yoyo) => o.yoyo = boolean(v, key)?,
+            id!(paused) => o.paused = boolean(v, key)?,
+            id!(reversed) => o.reversed = boolean(v, key)?,
+            id!(time_scale) => o.time_scale = number(v, key)?,
+            id!(smooth_child_timing) => o.smooth_child_timing = boolean(v, key)?,
+            id!(auto_remove_children) => o.auto_remove_children = boolean(v, key)?,
+            id!(keep) => o.keep = boolean(v, key)?,
+            id!(reduce) => o.reduce = parse_reduce(vm, v)?,
+            id!(id) | id!(tag) => o.tag = parse_tag(vm, v)?,
             _ => return Err(format!("timeline vars take options only; {key} is not one")),
         }
     }
@@ -2333,12 +2333,12 @@ fn method_ticker(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
             let (mut scale, mut paused, mut reduced, mut lag) = (None, None, None, None);
             for (key, v) in entries {
                 let r = match key {
-                    live_id!(time_scale) => number(v, key).map(|n| scale = Some(n)),
-                    live_id!(paused) => boolean(v, key).map(|b| paused = Some(b)),
-                    live_id!(reduced_motion) => {
+                    id!(time_scale) => number(v, key).map(|n| scale = Some(n)),
+                    id!(paused) => boolean(v, key).map(|b| paused = Some(b)),
+                    id!(reduced_motion) => {
                         boolean(v, key).map(|b| reduced = Some(b))
                     }
-                    live_id!(lag_smoothing) => parse_lag(vm, v).map(|l| lag = Some(l)),
+                    id!(lag_smoothing) => parse_lag(vm, v).map(|l| lag = Some(l)),
                     _ => Err(format!(
                         "ticker takes time_scale, paused, reduced_motion, lag_smoothing; {key} is not one"
                     )),
@@ -2391,7 +2391,7 @@ fn parse_lag(vm: &ScriptVm, v: ScriptValue) -> Parse<LagSmoothing> {
             adjusted: adjusted.max(0.0),
         });
     }
-    let s = number(v, live_id!(lag_smoothing))?;
+    let s = number(v, id!(lag_smoothing))?;
     Ok(if s > 0.0 {
         LagSmoothing::clamp(s)
     } else {
@@ -2482,7 +2482,7 @@ fn emit(v: ScriptValue, suppress_by_default: bool) -> Emit {
     let suppress = if v.is_nil() {
         suppress_by_default
     } else {
-        boolean(v, live_id!(suppress_events)).unwrap_or(suppress_by_default)
+        boolean(v, id!(suppress_events)).unwrap_or(suppress_by_default)
     };
     if suppress {
         Emit::Suppress
@@ -2871,49 +2871,49 @@ fn handle_is_alive(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
 }
 
 fn handle_time(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    number_prop(vm, args, live_id!(time), |a| a.time(), |c, x, ev| {
+    number_prop(vm, args, id!(time), |a| a.time(), |c, x, ev| {
         c.set_time(x, ev);
     }, false)
 }
 
 fn handle_total_time(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    number_prop(vm, args, live_id!(total_time), |a| a.total_time(), |c, x, ev| {
+    number_prop(vm, args, id!(total_time), |a| a.total_time(), |c, x, ev| {
         c.set_total_time(x, ev);
     }, false)
 }
 
 fn handle_progress(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    number_prop(vm, args, live_id!(progress), |a| a.progress(), |c, x, ev| {
+    number_prop(vm, args, id!(progress), |a| a.progress(), |c, x, ev| {
         c.set_progress(x, ev);
     }, false)
 }
 
 fn handle_total_progress(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    number_prop(vm, args, live_id!(total_progress), |a| a.total_progress(), |c, x, ev| {
+    number_prop(vm, args, id!(total_progress), |a| a.total_progress(), |c, x, ev| {
         c.set_total_progress(x, ev);
     }, false)
 }
 
 fn handle_time_scale(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    number_prop(vm, args, live_id!(time_scale), |a| a.time_scale(), |c, x, _| {
+    number_prop(vm, args, id!(time_scale), |a| a.time_scale(), |c, x, _| {
         c.set_time_scale(x);
     }, true)
 }
 
 fn handle_duration(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    number_prop(vm, args, live_id!(duration), |a| a.duration(), |c, x, _| {
+    number_prop(vm, args, id!(duration), |a| a.duration(), |c, x, _| {
         c.set_duration(x.max(0.0));
     }, true)
 }
 
 fn handle_paused(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    flag_prop(vm, args, live_id!(paused), |a| a.paused(), |c, value| {
+    flag_prop(vm, args, id!(paused), |a| a.paused(), |c, value| {
         c.set_paused(value);
     })
 }
 
 fn handle_reversed(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
-    flag_prop(vm, args, live_id!(reversed), |a| a.reversed(), |c, value| {
+    flag_prop(vm, args, id!(reversed), |a| a.reversed(), |c, value| {
         c.set_reversed(value);
     })
 }

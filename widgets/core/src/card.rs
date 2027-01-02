@@ -729,7 +729,7 @@ impl Widget for Card {
         // no corners to round.
         self.media
             .as_view()
-            .set_uniform(cx.cx.cx, live_id!(border_radius), &[self.radius as f32]);
+            .set_uniform(cx.cx.cx, id!(border_radius), &[self.radius as f32]);
 
         // No padding on the outer turtle. The media has to reach the card's
         // edges, and a container that pads everything cannot have one child
@@ -750,15 +750,15 @@ impl Widget for Card {
                 ..Layout::default()
             },
         );
-        cx.widget_tree_insert_child(self.uid, live_id!(media), self.media.clone());
+        cx.widget_tree_insert_child(self.uid, id!(media), self.media.clone());
         let media_walk = self.media.walk(cx.cx.cx);
         let _ = self.media.draw_walk(cx, scope, media_walk);
 
         cx.begin_turtle(Walk::fill_fit(), self.layout);
         for (name, slot) in [
-            (live_id!(header), &self.header),
-            (live_id!(body), &self.body),
-            (live_id!(footer), &self.footer),
+            (id!(header), &self.header),
+            (id!(body), &self.body),
+            (id!(footer), &self.footer),
         ] {
             // The slots are drawn here rather than by a container, so
             // nothing else puts them in the tree: without this a host could

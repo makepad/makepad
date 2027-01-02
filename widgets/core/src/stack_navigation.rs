@@ -8,7 +8,7 @@ use crate::{
     event::{BackGestureEdge, BackGestureState, DigitDevice, FingerCancelEvent, ScrollEvent, ScrollPhase, TouchPoint, TouchState, TouchUpdateEvent},
     scroll_motion::{critically_damped_spring, estimate_release_velocity, push_sample, FrameClock, ScrollSample},
 };
-use std::{cell::Cell, collections::HashMap};
+use std::cell::Cell;
 
 /// The slide's clock: raw frame deltas with no lag clamp (the Animator it
 /// replaces measured `nf.time - start_time`), and a first frame of 0.
@@ -20,10 +20,10 @@ const SLIDE_CLOCK: ClockPolicy = ClockPolicy {
 /// The one target of the slide host: this view.
 const SLIDE_SELF: TargetId = TargetId(0);
 /// The slid property, `slide` (a fraction of the view's width: 0 shown, 1 hidden).
-const SLIDE_PROP: PropKey = prop(live_id!(slide));
+const SLIDE_PROP: PropKey = prop(id!(slide));
 /// Tags of the two slides, read back from their events.
-const SLIDE_SHOW: Tag = tag(live_id!(slide_show));
-const SLIDE_HIDE: Tag = tag(live_id!(slide_hide));
+const SLIDE_SHOW: Tag = tag(id!(slide_show));
+const SLIDE_HIDE: Tag = tag(id!(slide_hide));
 
 /// A slide whose start waits for the script VM (see
 /// `StackNavigationView::start_slide`).
@@ -471,7 +471,7 @@ impl StackNavigationView {
                 let hide_to = self.slide;
                 let motion = self
                     .animator
-                    .state_motion(live_id!(slide), live_id!(show), Some(live_id!(hide)))
+                    .state_motion(id!(slide), id!(show), Some(id!(hide)))
                     .unwrap_or(StateMotion {
                         secs: 0.45,
                         ease: Ease::Emphasized,
@@ -487,7 +487,7 @@ impl StackNavigationView {
                 let hide_to = self.slide;
                 let motion = self
                     .animator
-                    .state_motion(live_id!(slide), live_id!(hide), Some(live_id!(show)))
+                    .state_motion(id!(slide), id!(hide), Some(id!(show)))
                     .unwrap_or(StateMotion {
                         secs: 0.45,
                         ease: Ease::Emphasized,
@@ -804,13 +804,13 @@ pub struct StackNavigation {
     interactive_transition: Option<InteractiveTransition>,
 
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
 
     #[rust]
     dynamic_views: ComponentMap<LiveId, WidgetRef>,
 
     #[rust]
-    dynamic_view_templates: HashMap<LiveId, LiveId>,
+    dynamic_view_templates: FastHashMap<LiveId, LiveId>,
 
     #[rust]
     next_dynamic_view_index: u64,
@@ -1463,7 +1463,7 @@ impl StackNavigation {
                 if let Some(outgoing) = outgoing {
                     views.push((outgoing, self.stack_view_ref(cx, outgoing).0.clone()));
                 } else {
-                    views.push((live_id!(root_view), self.view.widget(cx, ids!(root_view))));
+                    views.push((id!(root_view), self.view.widget(cx, ids!(root_view))));
                 }
                 views.push((incoming, self.stack_view_ref(cx, incoming).0.clone()));
                 views
@@ -1473,14 +1473,14 @@ impl StackNavigation {
                 if let Some(incoming) = incoming {
                     views.push((incoming, self.stack_view_ref(cx, incoming).0.clone()));
                 } else {
-                    views.push((live_id!(root_view), self.view.widget(cx, ids!(root_view))));
+                    views.push((id!(root_view), self.view.widget(cx, ids!(root_view))));
                 }
                 views.push((outgoing, self.stack_view_ref(cx, outgoing).0.clone()));
                 views
             }
             None => match self.current_view {
                 Some(current) => vec![(current, self.stack_view_ref(cx, current).0.clone())],
-                None => vec![(live_id!(root_view), self.view.widget(cx, ids!(root_view)))],
+                None => vec![(id!(root_view), self.view.widget(cx, ids!(root_view)))],
             },
         }
     }
@@ -1861,7 +1861,7 @@ impl StackNavigationRef {
     ///
     /// # Example
     /// ```ignore
-    /// navigation.push(cx, live_id!(settings_view));
+    /// navigation.push(cx, id!(settings_view));
     /// ```
     pub fn push(&self, cx: &mut Cx, view_id: LiveId) {
         if let Some(mut inner) = self.borrow_mut() {

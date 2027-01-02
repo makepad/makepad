@@ -353,7 +353,7 @@ impl AiChatSlot {
         if (strip - self.applied_inset).abs() < 0.01 {
             return;
         }
-        if let Some((_, body)) = window_view.children.iter().find(|(id, _)| *id == live_id!(body)) {
+        if let Some((_, body)) = window_view.children.iter().find(|(id, _)| *id == id!(body)) {
             if let Some(mut body) = body.borrow_mut::<KeyboardView>() {
                 body.set_left_inset(strip);
             }
@@ -415,7 +415,7 @@ impl AiChatSlot {
         match overlay {
             Some(overlay) => {
                 // Part of the tree under this slot: ui find and ui see it.
-                cx.widget_tree_insert_child(self.uid, live_id!(overlay), overlay.clone());
+                cx.widget_tree_insert_child(self.uid, id!(overlay), overlay.clone());
                 self.overlay = Some(overlay);
                 true
             }
@@ -569,7 +569,7 @@ pub fn window_intercept(
     let slot = window_view
         .children
         .iter()
-        .find(|(id, _)| *id == live_id!(ai_chat))
+        .find(|(id, _)| *id == id!(ai_chat))
         .map(|(_, widget)| widget.clone());
     let Some(slot) = slot else {
         return false;
@@ -583,7 +583,7 @@ pub fn window_intercept(
         // The body rect, live, for the strip, the draw and the hit test —
         // then the strip goes onto the body as its left inset, every
         // frame of the slide and once more when it has closed.
-        if let Some((_, body)) = window_view.children.iter().find(|(id, _)| *id == live_id!(body)) {
+        if let Some((_, body)) = window_view.children.iter().find(|(id, _)| *id == id!(body)) {
             s.set_body_rect(body.area().clipped_rect(cx));
         }
         s.apply_inset(cx, window_view);

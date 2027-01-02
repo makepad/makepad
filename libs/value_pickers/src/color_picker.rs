@@ -485,7 +485,7 @@ impl HdrColorPicker {
             None => format!("Everywhere this colour is used ({places} places)"),
         };
         let check = self.view.widget(cx, ids!(everywhere)).as_check_box();
-        check.set_text(&what);
+        check.set_text(cx, &what);
         check.set_active(cx, everywhere, Animate::No);
         self.view.widget(cx, ids!(everywhere)).set_visible(cx, places > 1);
     }

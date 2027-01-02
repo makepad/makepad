@@ -213,29 +213,29 @@ script_mod! {
 
         text_style_serif: theme.font_regular{
             font_family: FontFamily{
-                georgia := FontMember{system: "Georgia"}
-                liberation := FontMember{system: "Liberation Serif"}
+                georgia := FontMember{on_demand: true system: "Georgia"}
+                liberation := FontMember{on_demand: true system: "Liberation Serif"}
                 latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
             }
         }
         text_style_serif_bold: theme.font_bold{
             font_family: FontFamily{
-                georgia := FontMember{system: "Georgia" weight: 700.0}
-                liberation := FontMember{system: "Liberation Serif" weight: 700.0}
+                georgia := FontMember{on_demand: true system: "Georgia" weight: 700.0}
+                liberation := FontMember{on_demand: true system: "Liberation Serif" weight: 700.0}
                 latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
             }
         }
         text_style_serif_italic: theme.font_italic{
             font_family: FontFamily{
-                georgia := FontMember{system: "Georgia" italic: true}
-                liberation := FontMember{system: "Liberation Serif" italic: true}
+                georgia := FontMember{on_demand: true system: "Georgia" italic: true}
+                liberation := FontMember{on_demand: true system: "Liberation Serif" italic: true}
                 latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
             }
         }
         text_style_serif_bold_italic: theme.font_bold_italic{
             font_family: FontFamily{
-                georgia := FontMember{system: "Georgia" weight: 700.0 italic: true}
-                liberation := FontMember{system: "Liberation Serif" weight: 700.0 italic: true}
+                georgia := FontMember{on_demand: true system: "Georgia" weight: 700.0 italic: true}
+                liberation := FontMember{on_demand: true system: "Liberation Serif" weight: 700.0 italic: true}
                 latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
             }
         }
@@ -2254,7 +2254,12 @@ impl TextFlow {
             asc_lpxs / (PROBE_PT * LPXS_PER_PT),
             desc_lpxs / (PROBE_PT * LPXS_PER_PT),
         );
-        self.style_metrics_em[slot as usize] = Some(em);
+        // Without height the font is still on its way (a page fetches it), and a family still
+        // waiting for a face may be drawn in another one: measure again.
+        let family = self.get_text_style(slot).font_family_id();
+        if em.0 + em.1 > 0.0 && !cx.fonts.borrow().is_font_family_loading(family) {
+            self.style_metrics_em[slot as usize] = Some(em);
+        }
         em
     }
 
@@ -4673,7 +4678,7 @@ mod tests {
                         img := View{width: 24 height: 10}
                         pill := View{width: 40 height: 10}
                         wide := View{width: 400 height: 10}
-                        mark := mod.widgets.HighlightSpan{}
+                        highlight := mod.widgets.HighlightSpan{}
                         spoiler := mod.widgets.HighlightSpan{reason: " [Spoiler]  "}
                         probe := mod.widgets.GroundProbe{}
                     }
@@ -4774,7 +4779,7 @@ mod tests {
     #[test]
     fn styled_runs_wrap_like_one_text() {
         let mut drawer = HtmlDrawer::new();
-        // The tags only underline or strike through their text, so it keeps its width.
+        // The tags only underline, strike through or mark their text, so it keeps its width.
         for (body, plain) in [
             (
                 "Hello foo<u>bar</u>. Then <u>(</u>quux) and \"<a href='x'>a link</a>\" here, ok.",
@@ -4787,6 +4792,10 @@ mod tests {
             (
                 "<u>un</u>believable <u>Note</u>: x, y and <del>z</del>. foo <u>bar</u> baz",
                 "unbelievable Note: x, y and z. foo bar baz",
+            ),
+            (
+                "<mark>un</mark>believable (<mark>note, <u>well</u></mark>): x and y<mark>z</mark>. foo",
+                "unbelievable (note, well): x and yz. foo",
             ),
             (
                 "a hyphen<u>\u{AD}ation exam</u>\u{AD}ple with <del>soft\u{AD}hy</del>phens",
@@ -5123,7 +5132,7 @@ mod tests {
             "aaaa bbbb <b>cccc</b> dddd",
             "aaaa bbbb <code>cccc</code> dddd",
             "aaaa bbbb <a href='x'>cccc</a> dddd",
-            "aaaa bbbb <mark>cccc</mark> dddd",
+            "aaaa bbbb <highlight>cccc</highlight> dddd",
             "aaaa <img> bbbb <img> cccc",
         ] {
             for max_lines in [1, 2] {
@@ -5327,7 +5336,7 @@ mod tests {
         for body in [
             "aaaa bbbb <pill></pill> cccc",
             "aaaa bbbb <a href='x'>cccc dddd</a> eeee",
-            "aaaa bbbb <mark>cccc dddd</mark> eeee",
+            "aaaa bbbb <highlight>cccc dddd</highlight> eeee",
             "aaaa <spoiler>42</spoiler> bbbb",
         ] {
             for max_lines in [1, 2] {
@@ -5456,14 +5465,52 @@ mod tests {
         }
     }
 
+    /// A mark puts its color behind its text on each row it wraps to, and behind a link in it, and
+    /// the text after it goes back to the flow's own color.
+    #[test]
+    fn a_mark_colors_its_text_and_the_ground_behind_it() {
+        let mut drawer = HtmlDrawer::new();
+        let (ground, ink) = (drawer.html.mark_color, drawer.html.mark_text_color);
+        assert!(ground.w > 0.0 && ink.w > 0.0, "the theme colors a mark");
+        let plain_ink = drawer.html.text_flow.font_color;
+        let wrapped = "<mark>aaaa bbbb cccc dddd eeee ffff</mark>";
+        let wrapped_rows = drawer.draw(wrapped, 80.0)[0].laidout_text.rows.len();
+        assert!(wrapped_rows > 1);
+        for (body, width, marked_rows, last_ink) in [
+            ("aaaa <mark>bbbb</mark>", 1000.0, 1, ink),
+            ("aaaa <mark>bbbb</mark> cccc", 1000.0, 1, plain_ink),
+            ("<mark>aaaa <a href='x'>bbbb</a></mark> cccc", 1000.0, 2, plain_ink),
+            (wrapped, 80.0, wrapped_rows, ink),
+        ] {
+            drawer.draw(body, width);
+            let flow = &drawer.html.text_flow;
+            assert_eq!(flow.draw_text.color, last_ink, "{body:?}");
+            assert!(flow.highlight_colors.is_empty() && flow.font_colors.is_empty(), "{body:?}");
+            let inst = flow.draw_block.draw_vars.area.valid_instance(&drawer.cx).unwrap();
+            let shader = flow.draw_block.draw_vars.draw_shader_id.unwrap();
+            let layout = &drawer.cx.draw_shaders[shader.index].mapping.instances;
+            let (kind, color) = (layout.find(id!(block_type)).unwrap().offset, layout.find(id!(code_color)).unwrap().offset);
+            // Text between two grounds puts them in draw calls of their own.
+            let items = &drawer.cx.draw_lists[inst.draw_list_id].draw_items;
+            let grounds = (0..items.len())
+                .map(|index| &items[index])
+                .filter(|item| item.draw_call().is_some_and(|call| call.draw_shader_id == shader))
+                .flat_map(|item| item.instances.as_ref().unwrap().chunks_exact(layout.total_slots))
+                .filter(|quad| quad[kind].to_bits() == FlowBlockType::Code as u32)
+                .inspect(|quad| assert_eq!(&quad[color..color + 4], &[ground.x, ground.y, ground.z, ground.w], "{body:?}"))
+                .count();
+            assert_eq!(grounds, marked_rows, "{body:?}");
+        }
+    }
+
     #[test]
     fn highlighted_text_keeps_its_box_inside() {
         let mut drawer = HtmlDrawer::new();
         let pad_r = drawer.html.text_flow.inline_code_padding.right;
-        // Html can't know that a `mark` draws a box, so the text before it keeps room for its text only.
+        // Html can't know that a `highlight` draws a box, so the text before it keeps room for its text only.
         for (body, highlighted) in [
-            ("foo<mark>barbazquux</mark> qux and more words here", ["barbazquux"].as_slice()),
-            ("word<mark>joined</mark> word another<mark>(paren)</mark>.", ["joined", "(paren)"].as_slice()),
+            ("foo<highlight>barbazquux</highlight> qux and more words here", ["barbazquux"].as_slice()),
+            ("word<highlight>joined</highlight> word another<highlight>(paren)</highlight>.", ["joined", "(paren)"].as_slice()),
         ] {
             for width in (100..300).map(f64::from) {
                 drawer.check_rows_end_before(body, width, width - pad_r, |text| highlighted.contains(&text));

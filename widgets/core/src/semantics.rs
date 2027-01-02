@@ -25,13 +25,13 @@ pub fn apply_overrides(
         return;
     }
     let Some(props) = heap
-        .value(source, live_id!(a11y).into(), NoTrap)
+        .value(source, id!(a11y).into(), NoTrap)
         .as_object()
     else {
         return;
     };
     let get = |id: LiveId| heap.value(props, id.into(), NoTrap);
-    let role = get(live_id!(role));
+    let role = get(id!(role));
     let role_name = heap
         .string_with(role, |_, text| text.to_owned())
         .or_else(|| role.as_id().map(crate::widget_tree::live_id_token))
@@ -57,17 +57,17 @@ pub fn apply_overrides(
         }
     }
     for (key, target) in [
-        (live_id!(label), &mut node.name),
-        (live_id!(description), &mut node.description),
+        (id!(label), &mut node.name),
+        (id!(description), &mut node.description),
     ] {
         heap.string_with(get(key), |_, text| {
             makepad_platform::a11y::set_string(target, text)
         });
     }
-    if let Some(hidden) = get(live_id!(hidden)).as_bool() {
+    if let Some(hidden) = get(id!(hidden)).as_bool() {
         node.states.set(a11y_tree::States::HIDDEN, hidden);
     }
-    let live = get(live_id!(live));
+    let live = get(id!(live));
     let live = heap
         .string_with(live, |_, text| text.to_owned())
         .or_else(|| live.as_id().map(crate::widget_tree::live_id_token));
@@ -198,12 +198,12 @@ pub fn label_target(widget: &dyn Widget, fallback: Option<&ScriptObjectRef>, cx:
         return 0;
     }
     let Some(props) = heap
-        .value(source, live_id!(a11y).into(), NoTrap)
+        .value(source, id!(a11y).into(), NoTrap)
         .as_object()
     else {
         return 0;
     };
-    let target = heap.value(props, live_id!(label_for).into(), NoTrap);
+    let target = heap.value(props, id!(label_for).into(), NoTrap);
     let path: Vec<LiveId> = if let Some(path) = heap.string_with(target, |_, text| {
         text.split('.').map(LiveId::from_str).collect()
     }) {

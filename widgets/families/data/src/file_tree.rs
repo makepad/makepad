@@ -3,7 +3,6 @@ use {
         animator::*, drag_visual::CxDragVisualExt, label::LabelWidgetRefExt, makepad_derive_widget::*, makepad_draw::*, scroll_bars::ScrollBars,
         scroll_shadow::DrawScrollShadow, widget::*, widget_tree::CxWidgetExt,
     },
-    std::collections::HashSet,
 };
 
 script_mod! {
@@ -509,7 +508,7 @@ pub struct FileTree {
     #[rust]
     reveal_y: Option<f64>,
     #[rust]
-    open_nodes: HashSet<LiveId>,
+    open_nodes: FastHashSet<LiveId>,
 
     /// Each row is a widget of its own, registered in the widget tree as this
     /// tree's child under its node id (the design tweaker picks them).

@@ -44,6 +44,9 @@ pub mod scan;
 pub mod widget_hooks;
 pub mod family_api;
 pub mod test_cx;
+#[cfg(test)]
+#[path = "../../../platform/src/test_alloc.rs"]
+mod test_alloc;
 
 // Modules ordered to match script_mod calls
 pub mod rubber_view;
@@ -161,6 +164,7 @@ pub mod defer_with_redraw;
 pub mod slide_panel;
 
 pub mod flat_list;
+mod ui;
 
 pub mod perf_graph;
 pub mod screen_cap;
@@ -270,6 +274,7 @@ pub use crate::{
     // Navigation and panels
     touch_gesture::*,
     turtle_step::*,
+    ui::{choice_of, ActionVec, Ui, WidgetPath, WidgetUi},
 
     view::*,
     widget::{
@@ -1015,6 +1020,7 @@ fn register_library_widgets_units(
             }
         }
     }));
+    units.push(UiUnit::new("widgets: glass device", crate::gauss_view::device_override::script_mod));
     units.push(UiUnit::new("widgets: gauss_view", crate::gauss_view::script_mod));
     units.push(UiUnit::new("widgets: text_input", crate::text_input::script_mod));
     if grants.contains(HostGrants::DESKTOP_SHELL) { units.push(UiUnit::new("widgets: screen_cap", crate::screen_cap::script_mod)); }

@@ -6178,7 +6178,7 @@ impl FabColorPick {
     pub fn set_palette(&mut self, cx: &mut Cx, entries: Vec<(String, [f32; 4])>) {
         let colors: Vec<[f32; 4]> = entries.iter().map(|(_, c)| *c).collect();
         self.palette_names = entries.into_iter().map(|(n, _)| n).collect();
-        if let Some(mut strip) = self.popover.child(live_id!(palette)).borrow_mut::<FabPaletteStrip>() {
+        if let Some(mut strip) = self.popover.child(id!(palette)).borrow_mut::<FabPaletteStrip>() {
             strip.set_colors(cx, colors);
         }
         self.sync_pending = true;
@@ -6190,7 +6190,7 @@ impl FabColorPick {
             None if self.palette_names.is_empty() => String::new(),
             None => format!("theme colours ({})", self.palette_names.len()),
         };
-        self.popover.child(live_id!(palette_name)).set_text(cx, &text);
+        self.popover.child(id!(palette_name)).set_text(cx, &text);
     }
 
     /// Close without publishing: the host is about to bind the property
@@ -6230,7 +6230,7 @@ impl FabColorPick {
     fn sync_widgets(&mut self, cx: &mut Cx) {
         let [h, s, v] = self.hsv;
         let rgba = self.rgba();
-        if let Some(mut wheel) = self.popover.child(live_id!(wheel)).borrow_mut::<FabColorWheel>()
+        if let Some(mut wheel) = self.popover.child(id!(wheel)).borrow_mut::<FabColorWheel>()
         {
             wheel.set_hsv(cx, h, s, v);
         }
@@ -6239,23 +6239,23 @@ impl FabColorPick {
         // units the rows print it in. A row that is being dragged or typed
         // into refuses the write itself, so nothing stamps on the hand.
         let nums = [
-            (live_id!(num_r), (rgba[0] * 255.0) as f64),
-            (live_id!(num_g), (rgba[1] * 255.0) as f64),
-            (live_id!(num_b), (rgba[2] * 255.0) as f64),
-            (live_id!(num_a), (rgba[3] * 255.0) as f64),
-            (live_id!(num_h), (h * 360.0) as f64),
-            (live_id!(num_s), (s * 100.0) as f64),
-            (live_id!(num_v), (v * 100.0) as f64),
+            (id!(num_r), (rgba[0] * 255.0) as f64),
+            (id!(num_g), (rgba[1] * 255.0) as f64),
+            (id!(num_b), (rgba[2] * 255.0) as f64),
+            (id!(num_a), (rgba[3] * 255.0) as f64),
+            (id!(num_h), (h * 360.0) as f64),
+            (id!(num_s), (s * 100.0) as f64),
+            (id!(num_v), (v * 100.0) as f64),
         ];
         for (id, channel) in nums {
-            if id == live_id!(num_a) && !self.with_alpha {
+            if id == id!(num_a) && !self.with_alpha {
                 continue;
             }
             if let Some(mut num) = self.popover.child(id).borrow_mut::<FabValueInput>() {
                 num.set_value(cx, channel);
             }
         }
-        let hex = self.popover.child(live_id!(hex_row)).child(live_id!(hex));
+        let hex = self.popover.child(id!(hex_row)).child(id!(hex));
         if !hex.is_empty() {
             // Don't stomp the hex text while the person is typing in it, and
             // don't re-shape the run for a string it is already showing (see
@@ -6267,7 +6267,7 @@ impl FabColorPick {
                 }
             }
         }
-        if let Some(mut strip) = self.popover.child(live_id!(palette)).borrow_mut::<FabPaletteStrip>() {
+        if let Some(mut strip) = self.popover.child(id!(palette)).borrow_mut::<FabPaletteStrip>() {
             let byte = |v: f32| (v * 255.0).round() as i32;
             let current = strip
                 .colors
@@ -6410,14 +6410,14 @@ impl Widget for FabColorPick {
             let width = 244.0_f64;
             let strip_height = self
                 .popover
-                .child(live_id!(palette))
+                .child(id!(palette))
                 .borrow::<FabPaletteStrip>()
                 .map_or(0.0, |s| s.height_for(width - 16.0));
             // The A row is not drawn when this picker has no alpha, so it is
             // counted rather than assumed: the estimate decides which side of
             // the swatch the popover hangs from, and one row too many near
             // the foot of the window flips it over for nothing.
-            let a_row = self.popover.child(live_id!(num_a));
+            let a_row = self.popover.child(id!(num_a));
             if a_row.visible() != self.with_alpha {
                 a_row.set_visible(cx, self.with_alpha);
             }
@@ -6544,23 +6544,23 @@ impl Widget for FabColorPick {
                 let Some(widget_action) = action.as_widget_action() else {
                     continue;
                 };
-                let wheel_uid = self.popover.child(live_id!(wheel)).widget_uid();
-                let r_uid = self.popover.child(live_id!(num_r)).widget_uid();
-                let g_uid = self.popover.child(live_id!(num_g)).widget_uid();
-                let b_uid = self.popover.child(live_id!(num_b)).widget_uid();
-                let a_uid = self.popover.child(live_id!(num_a)).widget_uid();
-                let h_uid = self.popover.child(live_id!(num_h)).widget_uid();
-                let s_uid = self.popover.child(live_id!(num_s)).widget_uid();
-                let v_uid = self.popover.child(live_id!(num_v)).widget_uid();
+                let wheel_uid = self.popover.child(id!(wheel)).widget_uid();
+                let r_uid = self.popover.child(id!(num_r)).widget_uid();
+                let g_uid = self.popover.child(id!(num_g)).widget_uid();
+                let b_uid = self.popover.child(id!(num_b)).widget_uid();
+                let a_uid = self.popover.child(id!(num_a)).widget_uid();
+                let h_uid = self.popover.child(id!(num_h)).widget_uid();
+                let s_uid = self.popover.child(id!(num_s)).widget_uid();
+                let v_uid = self.popover.child(id!(num_v)).widget_uid();
                 let hex_uid = self
                     .popover
-                    .child(live_id!(hex_row))
-                    .child(live_id!(hex))
+                    .child(id!(hex_row))
+                    .child(id!(hex))
                     .widget_uid();
                 let pick_uid = self
                     .popover
-                    .child(live_id!(hex_row))
-                    .child(live_id!(pick))
+                    .child(id!(hex_row))
+                    .child(id!(pick))
                     .widget_uid();
                 if widget_action.widget_uid == pick_uid {
                     if let ButtonAction::Clicked(_) = widget_action.cast::<ButtonAction>() {
@@ -6570,7 +6570,7 @@ impl Widget for FabColorPick {
                     }
                     continue;
                 }
-                let strip_uid = self.popover.child(live_id!(palette)).widget_uid();
+                let strip_uid = self.popover.child(id!(palette)).widget_uid();
                 if widget_action.widget_uid == strip_uid {
                     match widget_action.cast::<FabPaletteAction>() {
                         FabPaletteAction::Hover(hot) => {
@@ -6582,7 +6582,7 @@ impl Widget for FabColorPick {
                             if let Some(name) = self.palette_names.get(i).cloned() {
                                 let color = self
                                     .popover
-                                    .child(live_id!(palette))
+                                    .child(id!(palette))
                                     .borrow::<FabPaletteStrip>()
                                     .and_then(|s| s.colors.get(i).copied());
                                 if let Some(c) = color {
@@ -7039,7 +7039,7 @@ mod tests {
 
         // The panel's filter field: the well, and the field inside it.
         let search = built(cx, "FabSearch");
-        let input = search.widget(&*cx, &[live_id!(input)]);
+        let input = search.widget(&*cx, &[id!(input)]);
         assert!(!input.is_empty(), "FabSearch no longer has an `input`");
         out.push(("FabSearch", shape(search.walk(cx))));
         out.push(("FabSearch/input", shape(input.walk(cx))));
@@ -7061,8 +7061,8 @@ mod tests {
                 .borrow::<FabColorPick>()
                 .expect("FabColorPick is a FabColorPick");
             (
-                popover.popover.widget(&*cx, &[live_id!(hex)]),
-                popover.popover.widget(&*cx, &[live_id!(pick)]),
+                popover.popover.widget(&*cx, &[id!(hex)]),
+                popover.popover.widget(&*cx, &[id!(pick)]),
             )
         };
         assert!(!hex.is_empty(), "the colour popover no longer has a `hex`");
@@ -10199,7 +10199,7 @@ mod fab_color_pick_shield {
         shut(&cx, "the host");
 
         open(&mut cx, &mut target);
-        let eyedropper = pick.borrow::<FabColorPick>().unwrap().popover.child(live_id!(hex_row)).child(live_id!(pick)).area();
+        let eyedropper = pick.borrow::<FabColorPick>().unwrap().popover.child(id!(hex_row)).child(id!(pick)).area();
         let at = middle(&cx, eyedropper);
         let (actions, _) = click(&mut cx, &root, at);
         assert!(
@@ -10218,7 +10218,7 @@ mod fab_color_pick_shield {
         open(&mut cx, &mut target);
         let cell = {
             let inner = pick.borrow::<FabColorPick>().unwrap();
-            let strip = inner.popover.child(live_id!(palette));
+            let strip = inner.popover.child(id!(palette));
             let strip = strip.borrow::<FabPaletteStrip>().unwrap();
             let rect = strip.area.rect(&cx);
             assert!(rect.size.x > 0.0, "the palette strip never drew");
@@ -10284,7 +10284,7 @@ mod fab_color_pick_shield {
     }
 
     fn wheel_hsv(pick: &WidgetRef) -> [f32; 3] {
-        row(pick, live_id!(wheel))
+        row(pick, id!(wheel))
             .borrow::<FabColorWheel>()
             .expect("the popover has a wheel")
             .hsv()
@@ -10294,8 +10294,8 @@ mod fab_color_pick_shield {
         pick.borrow::<FabColorPick>()
             .unwrap()
             .popover
-            .child(live_id!(hex_row))
-            .child(live_id!(hex))
+            .child(id!(hex_row))
+            .child(id!(hex))
             .text()
     }
 
@@ -10324,13 +10324,13 @@ mod fab_color_pick_shield {
         let (root, mut target) = start(&mut cx);
         let pick = root.widget(&cx, ids!(pick));
         opened_on(&mut cx, &root, &mut target, &pick, [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 0.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 0.0);
         // A third of the way along 0..360 is green.
-        drag_row(&mut cx, &root, &pick, live_id!(num_h), 1.0 / 3.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 120.0);
-        assert_eq!(row_value(&pick, live_id!(num_r)), 0.0, "R never heard the hue move");
-        assert_eq!(row_value(&pick, live_id!(num_g)), 255.0);
-        assert_eq!(row_value(&pick, live_id!(num_b)), 0.0);
+        drag_row(&mut cx, &root, &pick, id!(num_h), 1.0 / 3.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 120.0);
+        assert_eq!(row_value(&pick, id!(num_r)), 0.0, "R never heard the hue move");
+        assert_eq!(row_value(&pick, id!(num_g)), 255.0);
+        assert_eq!(row_value(&pick, id!(num_b)), 0.0);
         assert_eq!(hex_text(&pick), "#00ff00ff", "the hex field never heard it");
         assert!((wheel_hsv(&pick)[0] - 1.0 / 3.0).abs() < 1e-4, "the wheel never heard it");
     }
@@ -10343,11 +10343,11 @@ mod fab_color_pick_shield {
         let pick = root.widget(&cx, ids!(pick));
         opened_on(&mut cx, &root, &mut target, &pick, [1.0, 0.0, 0.0, 1.0]);
         // Half way along G: 128 of 255, which is orange at 30 degrees.
-        drag_row(&mut cx, &root, &pick, live_id!(num_g), 0.5);
-        assert_eq!(row_value(&pick, live_id!(num_g)), 128.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 30.0, "H never heard the byte move");
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0);
-        assert_eq!(row_value(&pick, live_id!(num_v)), 100.0);
+        drag_row(&mut cx, &root, &pick, id!(num_g), 0.5);
+        assert_eq!(row_value(&pick, id!(num_g)), 128.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 30.0, "H never heard the byte move");
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0);
+        assert_eq!(row_value(&pick, id!(num_v)), 100.0);
         assert_eq!(hex_text(&pick), "#ff8000ff", "the hex field never heard it");
         let hue = wheel_hsv(&pick)[0];
         assert!((hue - 30.0 / 360.0).abs() < 1e-3, "the wheel never heard it: {hue}");
@@ -10364,18 +10364,18 @@ mod fab_color_pick_shield {
         let (root, mut target) = start(&mut cx);
         let pick = root.widget(&cx, ids!(pick));
         opened_on(&mut cx, &root, &mut target, &pick, [1.0, 0.0, 0.0, 1.0]);
-        drag_row(&mut cx, &root, &pick, live_id!(num_h), 200.0 / 360.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0);
-        drag_row(&mut cx, &root, &pick, live_id!(num_s), 0.0);
-        assert_eq!(row_value(&pick, live_id!(num_s)), 0.0);
+        drag_row(&mut cx, &root, &pick, id!(num_h), 200.0 / 360.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0);
+        drag_row(&mut cx, &root, &pick, id!(num_s), 0.0);
+        assert_eq!(row_value(&pick, id!(num_s)), 0.0);
         assert_eq!(
-            row_value(&pick, live_id!(num_h)),
+            row_value(&pick, id!(num_h)),
             200.0,
             "the hue jumped when the colour went grey"
         );
-        drag_row(&mut cx, &root, &pick, live_id!(num_s), 1.0);
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0, "the hue did not come back");
+        drag_row(&mut cx, &root, &pick, id!(num_s), 1.0);
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0, "the hue did not come back");
     }
 
     /// And value down to black and back up again keeps both.
@@ -10385,15 +10385,15 @@ mod fab_color_pick_shield {
         let (root, mut target) = start(&mut cx);
         let pick = root.widget(&cx, ids!(pick));
         opened_on(&mut cx, &root, &mut target, &pick, [1.0, 0.0, 0.0, 1.0]);
-        drag_row(&mut cx, &root, &pick, live_id!(num_h), 200.0 / 360.0);
-        drag_row(&mut cx, &root, &pick, live_id!(num_v), 0.0);
-        assert_eq!(row_value(&pick, live_id!(num_v)), 0.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0, "black lost the hue");
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0, "black lost the saturation");
-        drag_row(&mut cx, &root, &pick, live_id!(num_v), 1.0);
-        assert_eq!(row_value(&pick, live_id!(num_v)), 100.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0, "the hue did not come back");
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0, "the saturation did not come back");
+        drag_row(&mut cx, &root, &pick, id!(num_h), 200.0 / 360.0);
+        drag_row(&mut cx, &root, &pick, id!(num_v), 0.0);
+        assert_eq!(row_value(&pick, id!(num_v)), 0.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0, "black lost the hue");
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0, "black lost the saturation");
+        drag_row(&mut cx, &root, &pick, id!(num_v), 1.0);
+        assert_eq!(row_value(&pick, id!(num_v)), 100.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0, "the hue did not come back");
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0, "the saturation did not come back");
     }
 
     /// A colour that went in as a hex comes back out of the hex field
@@ -10426,7 +10426,7 @@ mod fab_color_pick_shield {
         let (root, mut target) = start(&mut cx);
         let pick = root.widget(&cx, ids!(pick));
         opened_on(&mut cx, &root, &mut target, &pick, [1.0, 0.0, 0.0, 1.0]);
-        let at = along(&cx, &pick, live_id!(num_h), 0.25);
+        let at = along(&cx, &pick, id!(num_h), 0.25);
         cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
         let down = press(at);
         let actions = send(&mut cx, &root, &down);
@@ -10437,7 +10437,7 @@ mod fab_color_pick_shield {
                 .count()
         };
         assert_eq!(count(&actions), 1, "the press said its colour more than once");
-        let to = along(&cx, &pick, live_id!(num_h), 0.5);
+        let to = along(&cx, &pick, id!(num_h), 0.5);
         let actions = send(&mut cx, &root, &moved(to));
         assert_eq!(count(&actions), 1, "the move said its colour more than once");
         send(&mut cx, &root, &release(to));
@@ -10455,13 +10455,13 @@ mod fab_color_pick_shield {
         let pick = root.widget(&cx, ids!(pick));
         open_by_hand(&mut cx, &root, &mut target, &pick);
         for id in [
-            live_id!(num_r),
-            live_id!(num_g),
-            live_id!(num_b),
-            live_id!(num_a),
-            live_id!(num_h),
-            live_id!(num_s),
-            live_id!(num_v),
+            id!(num_r),
+            id!(num_g),
+            id!(num_b),
+            id!(num_a),
+            id!(num_h),
+            id!(num_s),
+            id!(num_v),
         ] {
             let r = row(&pick, id);
             let inner = r.borrow::<FabValueInput>().expect("the popover has that row");
@@ -10535,7 +10535,7 @@ mod fab_color_pick_shield {
     fn a_draggable_swatch_opens_on_the_release_and_carries_past_the_slop() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, _target) = carrier(&mut cx);
-        let pick = root.child(live_id!(pick));
+        let pick = root.child(id!(pick));
         let at = middle(&cx, pick.area());
         cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
 
@@ -10578,7 +10578,7 @@ mod fab_color_pick_shield {
     fn escape_calls_a_carry_off_and_the_release_after_it_says_nothing() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, _target) = carrier(&mut cx);
-        let pick = root.child(live_id!(pick));
+        let pick = root.child(id!(pick));
         let at = middle(&cx, pick.area());
         cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
         let down = press(at);
@@ -10599,7 +10599,7 @@ mod fab_color_pick_shield {
     fn a_carry_from_an_open_popover_shuts_it_and_leaves_no_lock() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, mut target) = carrier(&mut cx);
-        let pick = root.child(live_id!(pick));
+        let pick = root.child(id!(pick));
         pick.borrow_mut::<FabColorPick>().unwrap().open_popover(&mut cx);
         target.draw(&mut cx, &root);
         assert!(cx.sweep_lock_area().is_some(), "the open popover never took the pointer");
@@ -10630,7 +10630,7 @@ mod fab_color_pick_shield {
     fn a_picker_that_did_not_ask_to_carry_never_does() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, _target) = carrier(&mut cx);
-        let plain = root.child(live_id!(plain));
+        let plain = root.child(id!(plain));
         assert!(!plain.borrow::<FabColorPick>().unwrap().draggable, "the type default carries");
         let at = middle(&cx, plain.area());
         cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
@@ -10685,7 +10685,7 @@ mod fab_color_pick_shield {
         let under = root.widget(&cx, ids!(under));
         open_by_hand(&mut cx, &root, &mut target, &pick);
         let bar = under.area();
-        let at = in_popover(&cx, &pick, live_id!(num_r));
+        let at = in_popover(&cx, &pick, id!(num_r));
         assert!(
             pick.borrow::<FabColorPick>().unwrap().popover_rect().contains(at),
             "the row is not inside the popover, so this tests nothing"
@@ -10733,9 +10733,9 @@ mod fab_color_pick_shield {
             open_by_hand(&mut cx, &root, &mut target, &pick);
             target.draw(&mut cx, &root);
             let bar = under.area();
-            let wheel = in_popover(&cx, &pick, live_id!(wheel));
+            let wheel = in_popover(&cx, &pick, id!(wheel));
             let size = {
-                let child = pick.borrow::<FabColorPick>().unwrap().popover.child(live_id!(wheel));
+                let child = pick.borrow::<FabColorPick>().unwrap().popover.child(id!(wheel));
                 child.area().rect(&cx).size.x
             };
             let at = match which {
@@ -10743,7 +10743,7 @@ mod fab_color_pick_shield {
                 // itself is the saturation square.
                 "ring" => wheel - dvec2(0.0, size * (RING_OUTER + RING_INNER) * 0.5),
                 "square" => wheel,
-                _ => in_popover(&cx, &pick, live_id!(palette)),
+                _ => in_popover(&cx, &pick, id!(palette)),
             };
             cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
             let down = press(at);
@@ -10852,8 +10852,8 @@ mod fab_color_pick_shield {
                 .borrow::<FabColorPick>()
                 .unwrap()
                 .popover
-                .child(live_id!(hex_row))
-                .child(live_id!(hex));
+                .child(id!(hex_row))
+                .child(id!(hex));
             let figures = if with_alpha { 9 } else { 7 };
             assert_eq!(
                 hex.text().len(),
@@ -10862,7 +10862,7 @@ mod fab_color_pick_shield {
                 hex.text()
             );
             assert_eq!(
-                pick.borrow::<FabColorPick>().unwrap().popover.child(live_id!(num_a)).visible(),
+                pick.borrow::<FabColorPick>().unwrap().popover.child(id!(num_a)).visible(),
                 with_alpha,
                 "with_alpha={with_alpha}: the A row is drawn the wrong way round"
             );
@@ -10872,7 +10872,7 @@ mod fab_color_pick_shield {
                 .borrow::<FabColorPick>()
                 .unwrap()
                 .popover
-                .child(live_id!(num_r))
+                .child(id!(num_r))
                 .borrow::<FabValueInput>()
                 .unwrap()
                 .track_columns

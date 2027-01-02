@@ -823,8 +823,8 @@ impl Widget for NumberField {
 
         // Drawn here rather than by a container, so nothing else puts
         // them in the tree and a host can reach ids!(field.input).
-        cx.widget_tree_insert_child(self.uid, live_id!(input), self.input.clone());
-        cx.widget_tree_insert_child(self.uid, live_id!(spin), self.spin.clone());
+        cx.widget_tree_insert_child(self.uid, id!(input), self.input.clone());
+        cx.widget_tree_insert_child(self.uid, id!(spin), self.spin.clone());
 
         let mut input_walk = Walk::new(Size::Fixed(text_w), Size::Fixed(rect.size.y));
         input_walk.margin.left = self.pad_left;

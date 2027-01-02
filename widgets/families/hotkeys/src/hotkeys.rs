@@ -15,7 +15,7 @@
 //!
 //! ```text
 //! let keys = cx.global::<Hotkeys>();
-//! keys.register(live_id!(save), "Save", KeyChord::parse("Mod+S"), HotkeyScope::Global);
+//! keys.register(id!(save), "Save", KeyChord::parse("Mod+S"), HotkeyScope::Global);
 //! // in handle_event:
 //! if let Event::KeyDown(ke) = event {
 //!     if let Some(id) = Hotkeys::resolve_in(cx, ke) { ... }

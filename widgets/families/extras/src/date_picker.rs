@@ -678,7 +678,7 @@ impl Widget for DateField {
         // The well is drawn here rather than by a container, so nothing else
         // puts it in the tree; without this a host cannot reach the input
         // inside it at all.
-        cx.widget_tree_insert_child(self.uid, live_id!(well), self.well.clone());
+        cx.widget_tree_insert_child(self.uid, id!(well), self.well.clone());
         self.well.draw_walk(cx, scope, walk)
     }
 
@@ -1110,7 +1110,7 @@ impl Widget for DatePicker {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        cx.widget_tree_insert_child(self.uid, live_id!(popover), self.popover.clone());
+        cx.widget_tree_insert_child(self.uid, id!(popover), self.popover.clone());
         self.popover.draw_walk(cx, scope, walk)
     }
 

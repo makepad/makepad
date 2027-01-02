@@ -2199,7 +2199,7 @@ mod tests {
         assert_eq!(menu.defs.len(), 4, "the section without a label is dropped");
         assert_eq!(menu.defs[0].id, LiveId::from_str("intro"), "the id is the target's last segment");
         assert_eq!(menu.defs[0].target, "page.intro");
-        assert_eq!(menu.defs[1].id, live_id!(getting_ready));
+        assert_eq!(menu.defs[1].id, id!(getting_ready));
         assert_eq!(menu.defs[2].level, 6, "a level past six is six");
         assert_eq!(menu.defs[3].level, 1, "no level is level one");
         assert_eq!(menu.scroll_view, "a");
@@ -2581,9 +2581,9 @@ mod tests {
     fn a_section_id_comes_from_the_target_unless_one_is_written() {
         crate::on_test_cx(|| {
         assert_eq!(section_id("article.body.intro", None), LiveId::from_str("intro"));
-        assert_eq!(section_id("intro", Some(live_id!(start))), live_id!(start));
+        assert_eq!(section_id("intro", Some(id!(start))), id!(start));
         assert_eq!(LineSection::new("a.b", "B", 9).level, 6);
-        assert_eq!(LineSection::new("a.b", "B", 2).with_id(live_id!(x)).id, live_id!(x));
+        assert_eq!(LineSection::new("a.b", "B", 2).with_id(id!(x)).id, id!(x));
         });
     }
 

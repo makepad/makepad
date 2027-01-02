@@ -15,7 +15,7 @@ use makepad_svg::parse::{parse_svg, parse_svg_with, SvgParseOptions};
 use makepad_svg::path::{FillRule, LineCap, LineJoin, PathCmd, VectorPath};
 use makepad_svg::path_data::parse_path_data;
 use makepad_svg::resolve::{
-    apply_svg_view_fragment, hit_test_clip_path, instantiate_use, node_local_bbox,
+    apply_svg_view_fragment, hit_test_clip_path, instantiate_use, node_local_bbox, node_stroke_bbox,
     svg_intrinsic_size, walk_expanded_scene, BboxCache, SvgBudget,
 };
 use makepad_svg::tessellate::{compute_clip_radii, Tessellator, VVertex};
@@ -591,4 +591,57 @@ fn svg2_defs_hoisting_gradients_filters_views_clip_hit_test_and_memo_bbox() {
     assert!(!rp.cmds.is_empty());
     assert_eq!(parse_css_color("inherit"), Some(CssColor::Inherit));
     assert_eq!(parse_color("transparent"), Some((0.0, 0.0, 0.0, 0.0)));
+}
+
+#[test]
+fn the_last_value_of_a_property_in_the_cascade_wins() {
+    let props = SvgProps::from_cascade(vec![("x", "1"), ("fill", "red"), ("x", "2"), ("cx", "4"), ("fill", ""), ("x", "3")]);
+    let get = |name: &str| props.get(name).map(String::as_str);
+    assert_eq!((get("x"), get("fill"), get("cx")), (Some("3"), Some(""), Some("4")));
+    assert_eq!((get("y"), get("")), (None, None));
+    assert_eq!(props, SvgProps::from_cascade(vec![("cx", "4"), ("fill", ""), ("x", "3")]), "one value a name, whatever the order");
+    assert!(SvgProps::from_cascade(Vec::new()).get("x").is_none());
+
+    // attribute < stylesheet (specificity, then order) < inline < `!important`, on the nodes `<use>` keeps
+    let svg = r##"<svg viewBox="0 0 10 10"><style>
+        rect { stroke: red; stroke-width: 2; opacity: 0.5 !important; }
+        rect { stroke-width: 3; }
+        .c { stroke: blue; }
+      </style>
+      <defs><g id="g"><rect class="c" width="7" stroke-width="1" stroke="lime" opacity="1" fill="red" style="fill: lime; opacity: 0.9"/></g></defs>
+      <use href="#g"/></svg>"##;
+    let doc = parse_svg_with(svg, &SvgParseOptions::web()).unwrap();
+    let rect = &doc.defs.nodes_by_id["g"].unresolved.children[0];
+    let own = |name: &str| rect.own_props.get(name).map(String::as_str);
+    assert_eq!((own("width"), own("stroke-width"), own("stroke")), (Some("7"), Some("3"), Some("blue")));
+    assert_eq!((own("fill"), own("opacity"), own("style")), (Some("lime"), Some("0.5"), None));
+}
+
+/// Each `<use>` is instantiated where the one before it was: its bounds must be its own.
+#[test]
+fn document_bounds_measures_every_use_instance() {
+    let svg = r##"<svg viewBox="0 0 100 100"><defs>
+        <rect id="a" width="5" height="5"/><rect id="b" width="60" height="70"/>
+      </defs><use href="#a"/><use href="#b"/></svg>"##;
+    let doc = parse_svg_with(svg, &SvgParseOptions::web()).unwrap();
+    assert_eq!(doc.compute_bounds(), Some((0.0, 0.0, 60.0, 70.0)));
+}
+
+/// The two boxes of a node are cached side by side: having one doesn't answer for the other.
+#[test]
+fn a_bbox_cache_keeps_a_nodes_local_and_stroke_boxes_apart() {
+    let svg = r##"<svg viewBox="0 0 100 100"><g><rect width="10" height="20" stroke="red" stroke-width="4"/><g/></g></svg>"##;
+    let doc = parse_svg_with(svg, &SvgParseOptions::web()).unwrap();
+    let (mut budget, mut cache) = (SvgBudget::default(), BboxCache::default());
+    let basis = (100.0, 100.0);
+    let group = &doc.nodes[0];
+    let SvgSceneKind::Group(children) = &group.kind else { panic!("a group") };
+    for _ in 0..2 {
+        for node in [group, &children[0]] {
+            assert_eq!(node_local_bbox(&doc, node, basis, &mut budget, &mut cache), Some([0.0, 0.0, 10.0, 20.0]));
+            assert_eq!(node_stroke_bbox(&doc, node, basis, &mut budget, &mut cache), Some([-2.0, -2.0, 12.0, 22.0]));
+        }
+        assert_eq!(node_local_bbox(&doc, &children[1], basis, &mut budget, &mut cache), None, "an empty group has no box");
+        assert_eq!(budget.visited_nodes, 3, "each box is worked out once, also one that is none");
+    }
 }
