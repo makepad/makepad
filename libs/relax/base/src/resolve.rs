@@ -1343,7 +1343,6 @@ impl Resolver {
 
     /// The folder of package `package` in the git source `src` (fetched and mounted once).
     fn git_dir(&self, src: &GitSrc, package: &str) -> Result<String, String> {
-        inputs::uncacheable(); // A cache hit cannot replay git pins and VFS mounts.
         if let Some(d) = self.git.borrow().found.get(&(src.clone(), package.to_string())) {
             return Ok(d.clone());
         }
@@ -1377,6 +1376,9 @@ impl Resolver {
             return Ok((m.1.clone(), m.2, m.3.clone()));
         }
         let locked = self.ws.lock_git.iter().find(|(g, _)| g.same(src)).map(|(_, c)| *c);
+        if locked.is_none() {
+            inputs::uncacheable(); // A cache hit cannot replay git pins.
+        }
         let pinned = if locked.is_some() { None } else { self.git_pin(src)? };
         let revision = locked.or(pinned).or_else(|| match &src.reference {
             crate::git::fetch::GitRef::Rev(rev) => crate::gitstore::from_hex(&rev.to_ascii_lowercase()),
@@ -1386,12 +1388,14 @@ impl Resolver {
             if let Some(checkout) = crate::git::cargo::checkout(&crate::git::cargo::home(), &src.url, &commit) {
                 // rustc compiler/rustc_interface/src/passes.rs::parse reads Input::File directly.
                 // Cargo owns fetching; a resolved source path needs no second fetch or VFS copy.
+                crate::git::cargo::record_checkout_inputs(&checkout);
                 let root = normalize(&checkout.display().to_string());
                 let manifests = checkout_manifests(&root)?;
                 self.git.borrow_mut().mounts.push((src.clone(), root.clone(), commit, manifests.clone()));
                 return Ok((root, commit, manifests));
             }
         }
+        inputs::uncacheable(); // A cache hit cannot replay VFS mounts or newly pinned commits.
         let home = self.git.borrow().places.home.clone();
         let cache = home.join("cache");
         let commit = crate::git::fetch::fetch_source(&cache, &src.url, &src.reference, revision, self.offline)?;
@@ -1712,10 +1716,10 @@ fn checkout_manifests(root: &str) -> Result<Vec<String>, String> {
     let mut todo = vec![String::new()];
     while let Some(rel) = todo.pop() {
         let dir = if rel.is_empty() { root.to_string() } else { format!("{root}/{rel}") };
-        if !rel.is_empty() && crate::vfs::exists(format!("{dir}/.git")) { continue; }
+        let entries = inputs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?;
+        if !rel.is_empty() && entries.iter().any(|(name, _)| name == ".git") { continue; }
         let manifest = inputs::is_file(format!("{dir}/Cargo.toml"));
         if manifest { out.push(rel.clone()); }
-        let entries = inputs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?;
         for (name, is_dir) in entries.into_iter().rev() {
             if is_dir && !name.starts_with('.') && !(manifest && name == "target") {
                 todo.push(if rel.is_empty() { name } else { format!("{rel}/{name}") });

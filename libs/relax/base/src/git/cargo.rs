@@ -92,6 +92,49 @@ pub fn checkout(home: &Path, url: &str, commit: &Oid) -> Option<PathBuf> {
     None
 }
 
+/// Records the on-disk stamps that witness a Cargo git checkout still exists at the same commit.
+pub(crate) fn record_checkout_inputs(checkout: &Path) {
+    use crate::unit_cache as inputs;
+    if !inputs::is_file(checkout.join(".cargo-ok")) {
+        inputs::uncacheable();
+        return;
+    }
+    let git_entry = checkout.join(".git");
+    let git = if git_entry.is_dir() {
+        git_entry
+    } else {
+        let Ok(text) = inputs::read_disk_to_string(&git_entry) else {
+            inputs::uncacheable();
+            return;
+        };
+        let Some(rel) = text.trim().strip_prefix("gitdir: ") else {
+            inputs::uncacheable();
+            return;
+        };
+        checkout.join(rel)
+    };
+    let Ok(head_text) = inputs::read_disk_to_string(&git.join("HEAD")) else {
+        inputs::uncacheable();
+        return;
+    };
+    if store::from_hex(head_text.trim()).is_some() {
+        return;
+    }
+    let Some(reference) = head_text.trim().strip_prefix("ref: ") else {
+        inputs::uncacheable();
+        return;
+    };
+    let common = inputs::read_disk_to_string(&git.join("commondir"))
+        .map(|p| git.join(p.trim()))
+        .unwrap_or_else(|_| git.clone());
+    if inputs::read_disk_to_string(&common.join(reference)).is_ok() {
+        return;
+    }
+    if inputs::read_disk_to_string(&common.join("packed-refs")).is_err() {
+        inputs::uncacheable();
+    }
+}
+
 pub fn missing(home: &Path, url: &str, revision: &str) -> String {
     format!("{url}: git revision {revision} is not cached (offline); looked in {} and {}",
         home.join("git/checkouts").display(), home.join("git/db").display())
