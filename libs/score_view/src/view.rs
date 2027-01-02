@@ -730,10 +730,18 @@ impl Widget for ScoreView {
             font: render::TextFontRef(0),
             draw_text: &mut self.draw_text,
         };
+        let palette = if self.dark {
+            // The host's surface is the paper: `draw_bg` drew it.
+            let mut palette = render::ScorePalette::dark();
+            palette.paper.a = 0.0;
+            palette
+        } else {
+            render::ScorePalette::light()
+        };
         let _ = self.renderer.draw(
             cx,
             &plan,
-            if self.dark { render::ScorePalette::dark() } else { render::ScorePalette::light() },
+            palette,
             &mut self.draw_glyph,
             &mut self.draw_vector,
             &mut text,

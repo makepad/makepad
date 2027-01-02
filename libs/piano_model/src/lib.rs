@@ -38,6 +38,7 @@
 //
 // The scalar/SIMD kernel selection and its verification, and the multicore
 // (offline) path, are described in modal.rs and mt.rs.
+#![cfg_attr(relax, relax(hot))]
 
 pub mod simd;
 pub mod modal;

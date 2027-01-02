@@ -23,7 +23,7 @@
 
 use relax_attr::relax;
 
-mod bits;
+pub(crate) mod bits;
 mod header;
 mod layer3;
 mod synth;

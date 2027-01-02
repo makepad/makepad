@@ -309,7 +309,7 @@ impl SynthDisplay {
             }
         }
         if let (Some(t), Some(shader)) = (&self.texture, self.draw_screen.draw_vars.draw_shader_id) {
-            if let Some(slot) = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(data)) {
+            if let Some(slot) = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id!(data)) {
                 self.draw_screen.draw_vars.set_texture(slot, t);
             }
         }

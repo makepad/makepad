@@ -204,14 +204,15 @@ pub fn set_embedded_music_font(font: EmbeddedFont) {
     let _ = EMBEDDED.set(font);
 }
 
-/// The bundled SMuFL face and its metadata.
+/// The bundled SMuFL face and its metadata. They are in the binary, so they are not under
+/// `resources`, which packages ship as files (its licence is there).
 #[cfg(feature = "embed-bravura")]
 pub fn bravura() -> EmbeddedFont {
     EmbeddedFont {
         name: "Bravura",
-        otf: include_bytes!("../resources/fonts/bravura.otf"),
-        metadata: Some(include_bytes!("../resources/fonts/bravura_metadata.json")),
-        glyphnames: Some(include_bytes!("../resources/fonts/glyphnames.json")),
+        otf: include_bytes!("bravura/bravura.otf"),
+        metadata: Some(include_bytes!("bravura/bravura_metadata.json")),
+        glyphnames: Some(include_bytes!("bravura/glyphnames.json")),
     }
 }
 
@@ -1005,9 +1006,9 @@ mod tests {
     #[test]
     fn the_shipped_font_loads_when_present() {
         let font = load_from_bytes(
-            include_bytes!("../resources/fonts/bravura.otf"),
-            Some(include_bytes!("../resources/fonts/bravura_metadata.json")),
-            Some(include_bytes!("../resources/fonts/glyphnames.json")),
+            include_bytes!("bravura/bravura.otf"),
+            Some(include_bytes!("bravura/bravura_metadata.json")),
+            Some(include_bytes!("bravura/glyphnames.json")),
             "bundled Bravura",
         )
         .expect("the bundled music font loads");
