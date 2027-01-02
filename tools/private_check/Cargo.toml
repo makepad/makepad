@@ -9,5 +9,7 @@ publish = false
 [[bin]]
 name = "makepad-private-check"
 path = "src/main.rs"
-test = false
 bench = false
+
+[package.metadata.makepad]
+test-tree = "its test runs sh on the checkout's scan.sh, which a JIT overlay hides from other processes"

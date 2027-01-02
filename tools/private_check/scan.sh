@@ -19,6 +19,7 @@
 # the generic rules alone). Each is `<rule> <ERE>`: a line the POSIX extended regex matches,
 # case-insensitively, breaks <rule>; `and <rule> <ERE>`: ...and the line also matches this one;
 # `except <rule> <ERE>`: a match of <rule> this regex matches in full is fine (placeholders);
+# `only <rule> <ERE>`: <rule> holds only in files whose path this matches (so never in a message);
 # `define <name> <ERE>`: `@<name>@` in any of them stands for (<ERE>), so a tracked rule's shape
 # can take its private tokens from the untracked file. A rule that names one no file defines is off.
 # A real exception is a `<path or dir/> <rule> <reason>` line in tools/private_check/allow.
@@ -54,10 +55,11 @@ function load(f,   line, kind, name, re) {
         if (line ~ /^[ \t]*(#|$)/) continue
         kind = line; sub(/[ \t].*$/, "", kind)
         re = line; sub(/^[^ \t]+[ \t]+/, "", re)
-        if (kind == "except" || kind == "and" || kind == "define") {
+        if (kind == "except" || kind == "and" || kind == "only" || kind == "define") {
             name = re; sub(/[ \t].*$/, "", name)
             sub(/^[^ \t]+[ \t]+/, "", re)
             if (kind == "define") def[name] = tolower(re)
+            else if (kind == "only") onlyre[name] = tolower(re)
             else if (kind == "except") { nex[name]++; exre[name, nex[name]] = tolower(re) }
             else { na2[name]++; andre[name, na2[name]] = tolower(re) }
             continue
@@ -147,7 +149,7 @@ BEGIN {
     t = index(rest, "\t"); ln = substr(rest, 1, t - 1); raw = substr(rest, t + 1); text = tolower(raw)
     split("", said)
     for (i = 1; i <= n; i++) {
-        if (!live[i] || (rname[i] in said) || !match(text, rre[i]) || !also(i, text) || excused(i, text) || allowed(path, rname[i])) continue
+        if (!live[i] || (rname[i] in said) || ((rname[i] in onlyre) && tolower(path) !~ onlyre[rname[i]]) || !match(text, rre[i]) || !also(i, text) || excused(i, text) || allowed(path, rname[i])) continue
         # a line breaks a rule once, whichever of its regexes match
         said[rname[i]] = 1
         printf "%s:%s: %s\n", path, ln, rname[i]

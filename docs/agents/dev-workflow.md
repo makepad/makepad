@@ -214,8 +214,8 @@ Register a tracked upstream sync recipe with `devhub upstream add <recipe path>`
 - **Apps**:
   - `devhub live start <app> [--visible] [--env K=V]` returns `W<n>` at once; every file
     saved in the worktree ships to the box and hot-patches in;
-  - `--home <archive>` gives the app a home of its own on its box (`MAKEPAD_TEST_HOME`),
-    seeded with the archive's files (a capture to look at); it goes with the session;
+  - `--home <folder>` gives the app a home of its own on its box (`MAKEPAD_TEST_HOME`),
+    seeded with the folder's files (a capture to look at); it goes with the session;
   - `devhub live look <id>`: patched, a frame drawn, and a grab in
     `local/screencap/<lane>/` (a look, not a playtest);
   - `live wait <id> patched|verdict|settled|frame` waits for one of those; neither `frame` (the

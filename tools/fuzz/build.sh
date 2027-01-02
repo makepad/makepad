@@ -32,9 +32,12 @@ test_target=${2:?usage: tools/fuzz/build.sh <package> <test target | --lib>}
 if [ "$test_target" = "--lib" ]; then
     name=lib
     executable='unittests src/lib\.rs'
+    executable_main=$executable
 else
     name=$test_target
     executable="tests/$test_target\.rs"
+    # (a test that is a directory)
+    executable_main="tests/$test_target/main\.rs"
 fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -70,7 +73,7 @@ if [ "$test_target" = "--lib" ]; then
 else
     cargo test --release --target "$host" -p "$package" --test "$test_target" --no-run 2>&1 | tee "$log" >&2
 fi
-bin=$(sed -n "s|^ *Executable $executable (\(.*\))\$|\1|p" "$log" | tail -n 1)
+bin=$(sed -n -e "s|^ *Executable $executable (\(.*\))\$|\1|p" -e "s|^ *Executable $executable_main (\(.*\))\$|\1|p" "$log" | tail -n 1)
 case "$bin" in /*) ;; ?*) bin="$root/$bin" ;; esac
 [ -n "$bin" ] && [ -x "$bin" ] || { echo "tools/fuzz/build.sh: cargo named no test binary for $package $test_target" >&2; exit 1; }
 echo "$bin"

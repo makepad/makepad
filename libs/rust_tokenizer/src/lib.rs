@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 pub mod full_token;
 pub mod tokenizer;
 pub mod colorhex;

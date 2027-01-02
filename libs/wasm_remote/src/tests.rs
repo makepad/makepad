@@ -8,10 +8,12 @@ use crate::{
     pack::*,
     proof::{BrowserProof, DeviceKey, Frames, HostProof, Mode},
     rtc::{message, LinkPhase, RtcConfig, RtcHost},
-    server::{Frame, FrameReader, WebServer},
-    session::{LinkOut, RemoteApp, Session, LINES, LIVE, MAX_QUEUED_BYTES},
+    server::{Alive, Frame, FrameDecoder, Scheme, WebServer},
+    session::{LinkOut, Message, RemoteApp, Session, LINES, LIVE, LIVE_AHEAD, MAX_QUEUED_BYTES},
+    tls::{Names, SelfSigned},
 };
 use makepad_network::{digest::sha256_hash, tls::to_hex};
+use makepad_os_net::{tls13::{TlsClientConfig, TlsStream, TlsVerifyMode}, x509};
 use makepad_webrtc::{data::DataEvent, data_browser::DataBrowser};
 use std::{fs, io::{Read, Write}, net::{Ipv4Addr, TcpStream, UdpSocket}, path::{Path, PathBuf}, sync::{mpsc, Arc}, time::{Duration, Instant}};
 
@@ -103,6 +105,36 @@ fn packing_tells_only_forward_progress_and_reaches_its_total() {
     let total = compressing[0].1;
     assert!(compressing.len() > 4 && compressing.iter().all(|step| step.1 == total) && compressing.last() == Some(&(total, total)), "{compressing:?}");
     assert!(compressing.windows(2).all(|pair| pair[0].0 < pair[1].0), "{compressing:?}");
+}
+
+#[test]
+fn large_bundle_passes_size_hint_so_chunked_brotli_uses_the_large_hasher() {
+    // Over 4 MiB so Brotli's ChooseHasher picks H6 only when size_hint covers the archive, not one 256 KiB piece.
+    let mut big = input();
+    big.wasm = Vec::with_capacity(5 << 20);
+    big.wasm.extend_from_slice(b"\0asm\x01\0\0\0");
+    big.wasm.extend_from_slice(&filler(4_500_000, 9));
+    let packed = pack_mtwb(&SPEC, &big, PackProfile::OnDemand).unwrap();
+    let ends: Vec<usize> = packed.manifest.parts.iter().scan(0usize, |at, p| { *at += p.raw_bytes as usize; Some(*at) }).collect();
+    let compress = |size_hint: usize| {
+        let mut params = brotli::enc::BrotliEncoderParams::default();
+        params.quality = 7;
+        params.lgwin = 22;
+        params.size_hint = size_hint;
+        let mut w = brotli::CompressorWriter::with_params(Vec::new(), 1 << 16, &params);
+        let mut start = 0;
+        for (g, &end) in ends.iter().enumerate() {
+            for piece in packed.archive[start..end].chunks(256 << 10) { w.write_all(piece).unwrap(); }
+            start = end;
+            if g < 3 { w.flush().unwrap(); }
+        }
+        w.into_inner()
+    };
+    let hinted = compress(packed.archive.len());
+    let unhinted = compress(0);
+    assert_eq!(packed.br, hinted, "pack_mtwb passes archive.len() as Brotli size_hint");
+    assert_ne!(packed.br, unhinted, "size_hint changes the >4 MiB Brotli stream from H5 to H6");
+    assert!(unbrotli(&packed.br) == packed.archive);
 }
 
 #[test]
@@ -255,7 +287,7 @@ fn host(name: &str) -> (Arc<BundleHost>, PackedBundle, PathBuf) {
     write_bundle_atomic(&SPEC, &dir, &bundle).unwrap();
     let driver = Arc::new(NoCompiler { workspace: None, mode: "", why: "there is no compiler here" });
     let builder = BundleBuilder::new(&SPEC, dir.clone(), Arc::new(|_| {}), driver, true);
-    (BundleHost::new("Test app", false, BundleStore::with_dirs(&SPEC, vec![dir.clone()]), builder), bundle, dir)
+    (BundleHost::new("Test app", BundleStore::with_dirs(&SPEC, vec![dir.clone()]), builder), bundle, dir)
 }
 
 fn ask(port: u16, request: &str) -> (String, Vec<u8>) {
@@ -277,7 +309,7 @@ fn masked(first: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+fn server_frame(stream: &mut impl Read) -> (u8, Vec<u8>) {
     let mut head = [0; 2];
     stream.read_exact(&mut head).unwrap();
     let len = match head[1] {
@@ -288,6 +320,25 @@ fn server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes).unwrap();
     (head[0], bytes)
+}
+
+fn upgrade(port: u16, origin: &str) -> String {
+    format!("GET /ws/client HTTP/1.1\nHost: 127.0.0.1:{port}\nUpgrade: websocket\nConnection: keep-alive, Upgrade\n\
+        Sec-WebSocket-Version: 13\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\nOrigin: {origin}\n\n")
+}
+
+/// The page's WebSocket, and the head the server answered with.
+fn browser(port: u16) -> (TcpStream, String) {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    opened(stream, port, "http")
+}
+
+fn opened<S: Read + Write>(mut stream: S, port: u16, scheme: &str) -> (S, String) {
+    stream.write_all(upgrade(port, &format!("{scheme}://127.0.0.1:{port}")).replace('\n', "\r\n").as_bytes()).unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") { let mut byte = [0]; stream.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
+    (stream, String::from_utf8(head).unwrap())
 }
 
 #[test]
@@ -305,6 +356,19 @@ fn the_local_server_gives_the_page_the_bundle_and_a_live_link() {
         total += body.len();
     }
     assert!(total < 15 * 1024, "the page is {total} bytes");
+    let page = String::from_utf8(get("/remote.js", "").1).unwrap();
+    assert!(page.contains("onFirstFrame: () => { V.hide(); link.connect(); }") && page.matches("link.connect()").count() == 1,
+        "the link opens once the client's first picture is up");
+    // Safari takes the page's own WebSocket only by name; a `Host` that is no name adds nothing.
+    let policy = |host: &str| {
+        let (head, _) = ask(port, &format!("GET / HTTP/1.1\nHost: {host}\n\n"));
+        head.split("connect-src ").nth(1).and_then(|rest| rest.split(';').next()).unwrap_or("").to_owned()
+    };
+    for name in ["scope.local", "192.0.2.7:8080", "[2001:db8::7]:80"] {
+        assert_eq!(policy(name), format!("'self' ws://{name} wss://{name}"));
+    }
+    assert!(!policy("a;script-src").contains("ws:"));
+    assert!(get("/favicon.ico", "").0.starts_with("HTTP/1.1 204"));
     assert!(String::from_utf8(get("/", "").1).unwrap().contains("data-socket=\"client\""));
 
     let status = String::from_utf8(get("/wasm/status", "").1).unwrap();
@@ -324,17 +388,10 @@ fn the_local_server_gives_the_page_the_bundle_and_a_live_link() {
 
     // A public name pointed at this machine, and another page's WebSocket.
     assert!(ask(port, "GET /wasm/status HTTP/1.1\nHost: evil.example.com\n\n").0.starts_with("HTTP/1.1 403"));
-    let upgrade = |origin: &str| format!("GET /ws/client HTTP/1.1\nHost: 127.0.0.1:{port}\nUpgrade: websocket\nConnection: keep-alive, Upgrade\n\
-        Sec-WebSocket-Version: 13\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\nOrigin: {origin}\n\n");
-    assert!(ask(port, &upgrade("http://evil.example.com")).0.starts_with("HTTP/1.1 403"));
+    assert!(ask(port, &upgrade(port, "http://evil.example.com")).0.starts_with("HTTP/1.1 403"));
     assert!(get("/ws/client", "").0.starts_with("HTTP/1.1 400"));
 
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    stream.write_all(upgrade(&format!("http://127.0.0.1:{port}")).replace('\n', "\r\n").as_bytes()).unwrap();
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") { let mut byte = [0]; stream.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
-    let head = String::from_utf8(head).unwrap();
+    let (mut stream, head) = browser(port);
     assert!(head.starts_with("HTTP/1.1 101") && head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "the key's answer in RFC 6455: {head}");
     // A line in two fragments with a ping between them.
     for frame in [masked(0x01, b"RU"), masked(0x89, b"hi"), masked(0x80, b"N")] { stream.write_all(&frame).unwrap(); }
@@ -342,6 +399,7 @@ fn the_local_server_gives_the_page_the_bundle_and_a_live_link() {
     assert_eq!(server_frame(&mut stream), (0x82, [&[LINES][..], b"RUN"].concat()));
     stream.write_all(&masked(0x82, &[&[LINES][..], b"live"].concat())).unwrap();
     assert_eq!(server_frame(&mut stream), (0x82, [&[LIVE][..], &filler(130_000, 9)].concat()));
+    assert_eq!(server_frame(&mut stream), (0x89, vec![0, 0, 0, 1]), "the browser is asked whether it arrived");
     assert_eq!(server.viewers(), 1);
     stream.write_all(&masked(0x88, &[])).unwrap();
     assert_eq!(server_frame(&mut stream).0, 0x88);
@@ -350,15 +408,232 @@ fn the_local_server_gives_the_page_the_bundle_and_a_live_link() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The client with worker threads goes only to a page that says it can run it, and only beside
+/// a plain one of the same sources.
+#[test]
+fn a_page_that_can_run_threads_is_offered_their_bundle_beside_the_plain_one() {
+    let packed = |name: &str, build_id: &str, fingerprint: &str| {
+        let dir = temp(name);
+        let mut bundle = pack_mtwb(&SPEC, &PackInput { build_id: build_id.into(), ..input() }, PackProfile::OnDemand).unwrap();
+        bundle.manifest.source_fingerprint = Some(fingerprint.into());
+        write_bundle_atomic(&SPEC, &dir, &bundle).unwrap();
+        let driver = Arc::new(NoCompiler { workspace: None, mode: "", why: "there is no compiler here" });
+        let builder = BundleBuilder::new(&SPEC, dir.clone(), Arc::new(|_| {}), driver, true);
+        (dir.clone(), bundle, (BundleStore::with_dirs(&SPEC, vec![dir]), builder))
+    };
+    let (dir, plain, (store, builder)) = packed("threads-plain", "plain", &"5f".repeat(32));
+    let (threads_dir, threaded, threads) = packed("threads-shared", "threaded", &"6f".repeat(32));
+    let server = WebServer::start(BundleHost::with_threads("Test app", store, builder, threads), Arc::new(Echo { left: mpsc::channel().0 }), "client", 0).unwrap();
+    let get = |path: &str| ask(server.port(), &format!("GET {path} HTTP/1.1\nHost: 127.0.0.1\nAccept-Encoding: br\n\n"));
+    let status = |path: &str| String::from_utf8(get(path).1).unwrap();
+    assert!(get("/").0.contains("Cross-Origin-Embedder-Policy: require-corp"), "a page that may be isolated is");
+    assert!(status("/wasm/status").contains(r#""threaded":null"#));
+    let both = status("/wasm/status?threads=1");
+    assert!(both.contains(r#""build_id":"plain""#) && both.contains(r#""build_id":"threaded""#), "{both}");
+    assert!(get("/wasm/bundle.mtwb").1 == plain.br && get("/wasm/threaded.mtwb").1 == threaded.br);
+    drop(server);
+
+    let (host, _, alone) = host("threads-none");
+    let server = WebServer::start(host, Arc::new(Echo { left: mpsc::channel().0 }), "client", 0).unwrap();
+    let get = |path: &str| ask(server.port(), &format!("GET {path} HTTP/1.1\nHost: 127.0.0.1\n\n")).0;
+    assert!(!get("/").contains("Cross-Origin") && get("/wasm/threaded.mtwb").starts_with("HTTP/1.1 503"));
+    drop(server);
+    for dir in [dir, threads_dir, alone] { let _ = fs::remove_dir_all(dir); }
+}
+
+/// Sends without a pause, on the ordered channel or the live one.
+struct Feed { channel: u8 }
+struct FeedSession(LinkOut);
+impl Session for FeedSession { fn message(&mut self, _: u8, _: &[u8]) {} }
+impl Drop for FeedSession { fn drop(&mut self) { self.0.close() } }
+impl RemoteApp for Feed {
+    fn open(&self, out: LinkOut) -> Option<Box<dyn Session>> {
+        let (feed, channel) = (out.clone(), self.channel);
+        std::thread::spawn(move || while !feed.is_closed() {
+            if channel == LIVE { feed.latest(LIVE, vec![1; 100]) } else { feed.send(channel, vec![1; 100]); }
+            std::thread::sleep(Duration::from_millis(2));
+        });
+        Some(Box::new(FeedSession(out)))
+    }
+}
+
+/// A browser that only watches says nothing but its answers to pings, so a feed that never
+/// pauses has to ask too.
+#[test]
+fn a_steady_feed_keeps_its_link_for_as_long_as_the_browser_answers() {
+    fn watch(mut stream: impl Read + Write, channel: u8, alive: Alive) {
+        let (start, mut last) = (Instant::now(), Instant::now());
+        while start.elapsed() < 3 * alive.silent {
+            match server_frame(&mut stream) {
+                (0x82, bytes) => { assert_eq!(bytes[0], channel); last = Instant::now(); }
+                (0x89, asked) => stream.write_all(&masked(0x8a, &asked)).unwrap(),
+                other => panic!("channel {channel}, after {:?}: {other:?}", start.elapsed()),
+            }
+            assert!(last.elapsed() < alive.silent);
+        }
+        // One that does not answer is gone.
+        while server_frame(&mut stream).0 != 0x88 { assert!(start.elapsed() < Duration::from_secs(5)) }
+    }
+    for channel in [LINES, LIVE] {
+        for secure in [false, true] {
+            let (host, _, dir) = host(&format!("feed-{channel}-{secure}"));
+            let alive = Alive { ping: Duration::from_millis(40), silent: Duration::from_millis(150) };
+            let identity = secure.then(|| Arc::new(identity(&dir)));
+            let server = WebServer::start_alive(host, Arc::new(Feed { channel }), "client", identity, alive).unwrap();
+            if secure { watch(opened(secure_stream(server.port()), server.port(), "https").0, channel, alive) } else { watch(browser(server.port()).0, channel, alive) }
+            drop(server);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn names(dns: &[&str], ips: &[[u8; 4]]) -> Names {
+    Names { dns: dns.iter().map(|name| name.to_string()).collect(), ips: ips.iter().map(|ip| (*ip).into()).collect() }
+}
+
+fn identity(dir: &Path) -> SelfSigned { SelfSigned::open(&dir.join("tls"), "Scope", || names(&["scope.local"], &[[192, 0, 2, 7]])).unwrap() }
+
+/// A browser whose person let the certificate pass.
+fn secure_stream(port: u16) -> TlsStream<TcpStream> {
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let config = TlsClientConfig { server_name: Some("scope.local".into()), verify: TlsVerifyMode::InsecureSkipVerify, alpn, ..Default::default() };
+    TlsStream::connect(tcp, config, &[7; 96]).unwrap()
+}
+
+fn ask_secure(port: u16, request: &str) -> (String, Vec<u8>) {
+    let mut stream = secure_stream(port);
+    stream.write_all(request.replace('\n', "\r\n").as_bytes()).unwrap();
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).unwrap();
+    assert!(stream.conn().peer_closed(), "the server says that this is all");
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head") + 4;
+    (String::from_utf8(all[..end].to_vec()).unwrap(), all[end..].to_vec())
+}
+
+#[test]
+fn the_page_is_served_over_tls_and_plain_http_leads_there() {
+    let (host, bundle, dir) = host("tls");
+    let (left, gone) = mpsc::channel();
+    let server = WebServer::start_https(host, Arc::new(Echo { left }), "client", 0, Arc::new(identity(&dir))).unwrap();
+    let plain = server.redirect(0).unwrap();
+    let (port, from) = (server.port(), plain.port());
+    assert_eq!((server.scheme(), plain.scheme()), (Scheme::Https, Scheme::Http));
+    let get = |path: &str| ask_secure(port, &format!("GET {path} HTTP/1.1\nHost: scope.local:{port}\nAccept-Encoding: br\n\n"));
+    let (head, body) = get("/");
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains(&format!("connect-src 'self' wss://scope.local:{port};")), "{head}");
+    assert!(String::from_utf8(body).unwrap().contains("data-socket=\"client\""));
+    assert!(get("/wasm/bundle.mtwb").1 == bundle.br);
+    let cert = get("/cert.der").1;
+    assert!(x509::verify_hostname(&x509::parse_cert(&cert).unwrap(), "scope.local").is_ok());
+
+    // In the clear there is the certificate, the status and the way to the page.
+    let clear = |host: &str, path: &str| ask(from, &format!("GET {path} HTTP/1.1\nHost: {host}\n\n"));
+    for (host, name) in [(format!("scope.local:{from}"), "scope.local"), ("192.0.2.7".into(), "192.0.2.7"), (format!("[2001:db8::7]:{from}"), "[2001:db8::7]"), ("[2001:db8::7]".into(), "[2001:db8::7]")] {
+        for path in ["/", "/remote.js?x=1", "/wasm/bundle.mtwb", "/ws/client"] {
+            let (head, body) = clear(&host, path);
+            assert!(head.starts_with("HTTP/1.1 307 ") && head.contains(&format!("\r\nLocation: https://{name}:{port}{path}\r\n")) && body.is_empty(), "{host}{path}: {head}");
+        }
+    }
+    assert!(clear("a;b", "/").0.starts_with("HTTP/1.1 400") && clear("evil.example.com", "/").0.starts_with("HTTP/1.1 403"));
+    let (head, body) = clear("192.0.2.7", "/cert.der");
+    assert!(head.contains("Content-Type: application/pkix-cert") && body == cert);
+    assert!(String::from_utf8(clear("192.0.2.7", "/wasm/status").1).unwrap().contains(r#""build_id":"test-build""#));
+
+    // The live link: a frame in pieces of a byte each, one longer than a TLS record, a ping between.
+    assert!(ask_secure(port, &upgrade(port, &format!("http://127.0.0.1:{port}"))).0.starts_with("HTTP/1.1 403"), "a page that came in the clear");
+    let (mut stream, head) = opened(secure_stream(port), port, "https");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(stream.conn().negotiated_alpn() == Some(b"http/1.1") && server.viewers() == 1);
+    for byte in masked(0x82, &[&[LINES][..], b"RUN"].concat()) { stream.write_all(&[byte]).unwrap(); }
+    assert_eq!(server_frame(&mut stream), (0x82, [&[LINES][..], b"RUN"].concat()));
+    let long = [&[LINES][..], &filler(40_000, 5)].concat();
+    stream.write_all(&[masked(0x82, &long), masked(0x89, b"hi")].concat()).unwrap();
+    let mut both = [server_frame(&mut stream), server_frame(&mut stream)];
+    both.sort_by_key(|frame| frame.0);
+    assert!(both == [(0x82, long), (0x8a, b"hi".to_vec())]);
+    // Both ways at once: neither waits for the other.
+    for round in 0..40 {
+        stream.write_all(&masked(0x82, &[&[LINES][..], b"live"].concat())).unwrap();
+        stream.write_all(&masked(0x82, &[&[LINES][..], &[round; 2000]].concat())).unwrap();
+    }
+    let (mut lines, mut pictures) = (0, 0);
+    while lines < 40 {
+        match server_frame(&mut stream) {
+            (0x82, bytes) if bytes[0] == LINES => { assert_eq!(bytes[1..], [lines; 2000]); lines += 1; }
+            (0x82, bytes) => { assert!(bytes[1..] == filler(130_000, 9)); pictures += 1; }
+            (0x89, asked) => stream.write_all(&masked(0x8a, &asked)).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(pictures > 0);
+    // The server ends: the link with it, and nothing waits for the browser.
+    let start = Instant::now();
+    drop(plain);
+    drop(server);
+    gone.recv_timeout(Duration::from_secs(5)).expect("the session ends with its server");
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_certificate_stays_until_a_name_or_the_time_asks_for_another() {
+    const DAY: u64 = 86_400;
+    let dir = temp("identity");
+    let at = |names: &Names, now| SelfSigned::open(&dir, "Scope", Names::default).unwrap().config_at(names, now);
+    let (home, now) = (names(&["scope.local"], &[[192, 0, 2, 7]]), 1_800_000_000);
+    let first = at(&home, now);
+    let cert = x509::parse_cert(&first.cert_der).unwrap();
+    assert_eq!((cert.not_before, cert.not_after), (now - DAY, now + 390 * DAY));
+    for name in ["scope.local", "localhost", "192.0.2.7", "127.0.0.1"] { assert!(x509::verify_hostname(&cert, name).is_ok(), "{name}"); }
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir.join("key.bin")).unwrap().permissions()) & 0o777, 0o600);
+
+    // Another start, a network that is not there yet, and a clock that is not set: the same one.
+    let unset = 1_767_225_600;
+    for (names, now) in [(&home, now), (&Names::default(), now + 300 * DAY), (&home, unset)] { assert!(at(names, now).cert_der == first.cert_der, "{names:?} {now}"); }
+    // Another address, the last month, a clock set back: another one of the same key.
+    let mut last = first.clone();
+    for (names, now) in [(&names(&["scope.local"], &[[192, 0, 2, 8]]), now), (&names(&["other.local"], &[]), now), (&home, now + 361 * DAY), (&home, now)] {
+        let next = at(names, now);
+        assert!(next.cert_der != last.cert_der && next.key_x963 == first.key_x963, "{names:?} {now}");
+        last = next;
+    }
+    // A first start with the clock not set: the certificate is good once it is.
+    fs::remove_file(dir.join("cert.der")).unwrap();
+    let early = at(&home, unset);
+    assert!(at(&home, 1_798_300_000).cert_der == early.cert_der);
+    // A damaged key is replaced, and its certificate with it.
+    fs::write(dir.join("key.bin"), [4; 97]).unwrap();
+    let other = at(&home, now);
+    assert!(other.key_x963 != first.key_x963 && x509::parse_cert(&other.cert_der).unwrap().spki_der.ends_with(&other.key_x963[..65]));
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn browser_frames_are_bounded_and_masked() {
-    let read = |bytes: Vec<u8>| FrameReader::new(&bytes[..], 1000).next();
+    let decode = |bytes: &[u8]| { let mut frames = FrameDecoder::new(1000); frames.feed(bytes); frames.next() };
+    let read = |bytes: Vec<u8>| decode(&bytes).map(|frame| frame.expect("a whole frame"));
     assert_eq!(read(masked(0x82, &[5; 300])).unwrap(), Frame::Binary(vec![5; 300]));
     assert!(read(masked(0x82, &[5; 1001])).is_err());
     assert!(read(vec![0x82, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]).is_err(), "a claimed length reserves nothing");
     assert!(read(vec![0x82, 1, 5]).is_err(), "unmasked");
     assert!(read(masked(0x80, b"x")).is_err() && read(masked(0x09, b"x")).is_err() && read(masked(0xc2, b"x")).is_err());
     assert!(read([masked(0x02, &[1; 600]), masked(0x80, &[1; 600])].concat()).is_err(), "fragments join up to the same bound");
+
+    // However the bytes are cut, the messages are the same.
+    let all = [masked(0x01, b"RU"), masked(0x89, b"hi"), masked(0x80, b"N"), masked(0x82, &[5; 300]), masked(0x88, &[])].concat();
+    let whole = [Frame::Ping(b"hi".to_vec()), Frame::Text(b"RUN".to_vec()), Frame::Binary(vec![5; 300]), Frame::Close];
+    for piece in [1, 2, 7, 100, all.len()] {
+        let (mut frames, mut got) = (FrameDecoder::new(1000), Vec::new());
+        for bytes in all.chunks(piece) {
+            frames.feed(bytes);
+            while let Some(frame) = frames.next().unwrap() { got.push(frame); }
+        }
+        assert_eq!(got, whole, "{piece} bytes at a time");
+    }
+    assert_eq!(decode(&all[..5]).unwrap(), None);
 }
 
 #[test]
@@ -367,12 +642,28 @@ fn a_slow_link_keeps_the_newest_picture_and_ends_when_stuck() {
     for n in 0..5 { link.latest(LIVE, vec![n]); }
     assert!(link.send(LINES, b"a".to_vec()) && link.send(LINES, b"b".to_vec()));
     let next = || link.next(Duration::ZERO).unwrap();
-    assert_eq!([next(), next(), next(), next()], [Some((LINES, b"a".to_vec())), Some((LINES, b"b".to_vec())), Some((LIVE, vec![4])), None]);
+    let line = |bytes: &[u8]| Some(Message { channel: LINES, bytes: bytes.to_vec(), live: None });
+    let live = |byte, number| Some(Message { channel: LIVE, bytes: vec![byte], live: Some(number) });
+    assert_eq!([next(), next(), next(), next()], [line(b"a"), line(b"b"), live(4, 1), None]);
     assert!(link.wait_sent(Duration::ZERO), "it all went out");
     link.latest(LIVE, vec![5]);
     assert!(!link.wait_sent(Duration::ZERO));
     let taker = { let link = link.clone(); std::thread::spawn(move || link.next(Duration::from_secs(5))) };
-    assert!(link.wait_sent(Duration::from_secs(5)) && taker.join().unwrap() == Ok(Some((LIVE, vec![5]))), "taking the last one wakes the app");
+    assert!(link.wait_sent(Duration::from_secs(5)) && taker.join().unwrap() == Ok(live(5, 2)), "taking the last one wakes the app");
+
+    // The network's buffers would take many more: a browser that does not answer gets no older ones.
+    for n in 3..=LIVE_AHEAD { link.latest(LIVE, vec![n as u8]); assert_eq!(next(), live(n as u8, n)); }
+    assert!(!link.wait_sent(Duration::ZERO), "nothing is queued, but the app's next picture would wait");
+    for n in 50..60 { link.latest(LIVE, vec![n]); }
+    link.send(LINES, b"c".to_vec());
+    assert_eq!([next(), next()], [line(b"c"), None], "ordered messages do not wait for pictures");
+    for wrong in [0, LIVE_AHEAD + 1, u32::MAX] { link.heard(wrong); assert_eq!(next(), None, "{wrong}"); }
+    link.heard(3);
+    link.heard(2);
+    assert_eq!(next(), live(59, LIVE_AHEAD + 1), "the newest of them");
+    let app = { let link = link.clone(); std::thread::spawn(move || link.wait_sent(Duration::from_secs(5))) };
+    link.heard(LIVE_AHEAD + 1);
+    assert!(app.join().unwrap(), "an answer wakes the app");
     assert!(!link.send(LINES, vec![0; MAX_QUEUED_BYTES + 1]) && link.is_closed() && link.next(Duration::ZERO).is_err());
 }
 

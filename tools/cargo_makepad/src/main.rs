@@ -68,10 +68,10 @@ fn show_help() {
     println!("       --port=8010                               The port to run the wasm webserver");
     println!("       --lan                                     Bind the webserver to your lan ip");
     println!(
-        "       --production                              Release profile, strip, Brotli, optional Binaryen -Oz"
+        "       --production                              The shipping build: --release --strip --brotli --wasm-opt --lto=thin --panic=trap --opt-speed=makepad-script:s,makepad-micro-serde:s"
     );
     println!(
-        "       --lto                                     With --production, opt into the small profile (fat LTO)"
+        "       --lto=<off|thin|fat>                      Whole-program optimisation at the link (bare --lto: fat; thin usually downloads smaller)"
     );
     println!(
         "       --strip                                   Shipping-size wasm optimization pass (implies custom-section stripping)"
@@ -81,6 +81,12 @@ fn show_help() {
     );
     println!(
         "       --wasm-opt                                Run Binaryen wasm-opt -Oz when a compatible version is on PATH"
+    );
+    println!(
+        "       --panic=<abort|trap>                      trap: panics stop without a message (smaller); target/makepad-wasm-app/<profile>/<app>.symbols.txt says what each trap's code offset was"
+    );
+    println!(
+        "       --opt-level=<z|s|2|3>                     The base optimisation level (default z, for size)"
     );
     println!(
         "       --no-location-detail                      Omit panic file/line/column detail (an unstable rustc flag; a production diagnostic tradeoff)"
@@ -111,7 +117,7 @@ fn show_help() {
         "       --link-table                              Export a growable function table (runtime-linked wasm modules)"
     );
     println!(
-        "       --opt-speed=<crate,..>                    Build these crates at opt-level 3 (the rest for size)"
+        "       --opt-speed=<crate[:level],..>            Build these crates at opt-level 3, or at the level named (the rest for size)"
     );
     println!(
         "       MAKEPAD_WEB_BACKEND=<auto|webgpu|webgl2>  The GPU API the page asks for (auto: WebGPU, else WebGL2; ?backend= wins)"
@@ -251,6 +257,12 @@ fn show_help() {
     println!("       --name='<DISPLAY NAME>'                    Override the bundle/folder name and launcher display name");
     println!("       --identifier='<ID>'                        Override the bundle identifier");
     println!("       --icon='<PNG PATH>'                        Override the manifest icon (relative to the working directory)");
+    println!(
+        "       --lto=<off|thin|fat>                       Link-time optimisation (default the Cargo profile's; fat: smallest, a much longer link; time the app's hot loops)"
+    );
+    println!(
+        "       --keep-symbols                             Ship the executable's symbols (by default only the one in target/ keeps them, for crash reports)"
+    );
     println!(
         "       --install[=DIR]                            Also install it into DIR (default ~/.makepad/apps), outside target/"
     );

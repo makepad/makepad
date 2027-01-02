@@ -4,14 +4,28 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "A native Makepad app's own UI in a browser: its web client's bundle, built on demand, served over LAN HTTP with a WebSocket, or peer to peer over WebRTC"
+description = "A native Makepad app's own UI in a browser: its web client's bundle, built on demand, served over LAN HTTPS with a WebSocket, or peer to peer over WebRTC"
+
+[package.metadata.makepad.platform-gaps]
+windows = { "test:web_js" = "its pages run in CEF on Linux only (libs/web_test)" }
+
+# Chromium re-runs the test binary as its subprocesses, which the JIT's runner is not.
+[package.metadata.makepad.native-tests]
+"test:web_js" = "its pages run in CEF (libs/web_test), and Chromium re-runs the test binary as its subprocesses"
 
 [features]
 # The browser's half of a proof and fixed randomness, for the tests of crates that use this one.
 test-hooks = []
 
+# The pages' JavaScript under its tests, in our own CEF (libs/web_test); Linux.
+[[test]]
+name = "web_js"
+harness = false
+
 [dependencies]
-makepad-network = { path = "../../platform/network" }
+# The hardware's AES-GCM for HTTPS, and random numbers.
+makepad-network = { path = "../../platform/network", features = ["pure-rust-tls"] }
+makepad-os-net = { path = "../../os/net" }
 makepad-strict-json = { path = "../strict_json" }
 makepad-bounded-http = { path = "../bounded_http" }
 makepad-web-pack = { path = "../web_pack" }
@@ -23,3 +37,4 @@ makepad-fast-inflate = { path = "../fast_inflate" }
 
 [dev-dependencies]
 makepad-webrtc = { path = "../webrtc", features = ["browser"] }
+makepad-web-test = { path = "../web_test" }

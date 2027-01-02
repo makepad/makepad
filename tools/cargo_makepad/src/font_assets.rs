@@ -322,11 +322,12 @@ pub fn no_skip(_: &Path) -> bool {
     false
 }
 
+pub const FONT_EXTENSIONS: [&str; 3] = ["ttf", "otf", "ttc"];
+
 pub fn is_font_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .map(|extension| matches!(extension.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
-        .unwrap_or(false)
+        .is_some_and(|extension| FONT_EXTENSIONS.iter().any(|font| extension.eq_ignore_ascii_case(font)))
 }
 
 fn is_brotli_font_path(path: &Path) -> bool {

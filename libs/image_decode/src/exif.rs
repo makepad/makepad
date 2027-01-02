@@ -254,11 +254,15 @@ pub(crate) mod tests {
     /// `png` with an `eXIf` chunk carrying orientation `o` spliced in before its first `IDAT`,
     /// or before `IEND` when `late`.
     pub(crate) fn with_exif(png: &[u8], o: u16, late: bool) -> Vec<u8> {
+        with_chunk(png, b"eXIf", &tiff(o), late)
+    }
+
+    /// `png` with one more chunk before its first `IDAT`, or before `IEND` when `late`.
+    fn with_chunk(png: &[u8], kind: &[u8; 4], body: &[u8], late: bool) -> Vec<u8> {
         let at = png.windows(4).position(|w| w == if late { b"IEND" } else { b"IDAT" }).unwrap() - 4;
-        let body = tiff(o);
         let mut chunk = (body.len() as u32).to_be_bytes().to_vec();
-        chunk.extend_from_slice(b"eXIf");
-        chunk.extend_from_slice(&body);
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(body);
         chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
         [&png[..at], &chunk, &png[at..]].concat()
     }
@@ -289,5 +293,54 @@ pub(crate) mod tests {
         assert_eq!((decoded.width, decoded.height), (h, w), "the early eXIf turns the decoded picture");
         let decoded = crate::decode_png(&late, &crate::Limits::DEFAULT).unwrap();
         assert_eq!((decoded.width, decoded.height, &decoded.frames[0]), (w, h, &rgba), "the late eXIf leaves it as stored");
+    }
+
+    /// `text` as a zlib stream of one stored block.
+    fn stored_zlib(text: &[u8]) -> Vec<u8> {
+        let (a, b) = text.iter().fold((1u32, 0u32), |(a, b), &v| ((a + u32::from(v)) % 65521, (b + a + u32::from(v)) % 65521));
+        let len = text.len() as u16;
+        [&[0x78, 0x01, 0x01][..], &len.to_le_bytes(), &(!len).to_le_bytes(), text, &(b << 16 | a).to_be_bytes()].concat()
+    }
+
+    #[test]
+    fn compressed_png_metadata_expands_within_one_allowance() {
+        let grey = |w: usize, h: usize| {
+            let mut png = Vec::new();
+            makepad_zune_png::PngEncoder::new(&vec![0; w * h], EncoderOptions::new(w, h, ColorSpace::Luma, BitDepth::Eight)).encode(&mut png).unwrap();
+            png
+        };
+        // The pixel data of a blank picture: a few KB that inflate to 4 MB and a little.
+        let blank = grey(4096, 1024);
+        let mut zeros = Vec::new();
+        let mut chunks = &blank[8..];
+        while let Some((head, tail)) = chunks.split_first_chunk::<8>() {
+            let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+            if &head[4..] == b"IDAT" { zeros.extend_from_slice(&tail[..len]); }
+            chunks = &tail[len + 4..];
+        }
+        assert!(zeros.len() < 100_000, "the pixels compress: {}", zeros.len());
+
+        let hex: String = tiff(6).iter().map(|b| format!("{b:02x}")).collect();
+        let profile = format!("\nexif\n{}\n{hex}\n", tiff(6).len());
+        let text = |keyword: &str, stream: &[u8]| [keyword.as_bytes(), &[0, 0], stream].concat();
+        let mut png = with_chunk(&grey(3, 2), b"zTXt", &text("Raw profile type exif", &stored_zlib(profile.as_bytes())), false);
+        for _ in 0..8 {
+            png = with_chunk(&png, b"zTXt", &text("Comment", &zeros), false);
+        }
+        png = with_chunk(&png, b"iCCP", &text("Profile", &zeros), false);
+
+        let mut decoder = makepad_zune_png::PngDecoder::new(makepad_zune_png::makepad_zune_core::bytestream::ZCursor::new(&png));
+        decoder.decode_headers().unwrap();
+        let info = decoder.info().unwrap();
+        let held: usize = info.ztxt_chunk.iter().map(|c| c.text.capacity()).sum();
+        assert!((8 << 20..=16 << 20).contains(&held), "the texts within the allowance are kept, the others left out: {held}");
+        assert_eq!(info.ztxt_chunk[0].text, profile.as_bytes());
+        assert!(info.ztxt_chunk[0].text.capacity() < 1024, "a small text holds no more than itself");
+        assert!(info.icc_profile.is_none(), "the profile shares the allowance");
+
+        let path = std::path::Path::new("");
+        assert_eq!(crate::image_size_by_data(&png, path).unwrap(), (2, 3), "its raw profile still turns it");
+        let decoded = crate::decode(path, &png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 3));
     }
 }

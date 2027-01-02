@@ -5,7 +5,7 @@
 //! with a broker in [`BridgeHosts::aios`], the AI services gate on 5004.
 //!
 //! Where the hypervisor comes from: the MakepadOS host registers a factory
-//! ([`register_hypervisor`]; `jit_host`'s `PalHypervisor` over the PAL v6 entries), and the app
+//! ([`register_hypervisor`]; `relax_host`'s `PalHypervisor` over the PAL v6 entries), and the app
 //! picks this backend when one is registered ([`hypervisor_available`]). Tests hand a
 //! `MockHypervisor` straight to [`MakepadOsVmBackend::start_with_hypervisor`].
 //!
@@ -28,7 +28,7 @@ use makepad_os_vmm::vsock_bridge::{
     AiosGate, AiosTarget, BridgeServices, BrowserRemoteGate, BrowserRemoteTarget, ClipboardBridge, ClipboardHost, ClipboardPolicy, HostPipe, RemoteGatePolicy, VsockBridge, VsockCapabilities, WorkspaceBridge,
 };
 pub use makepad_os_vmm::{clear_hypervisor, hypervisor_available, register_hypervisor, HypervisorFactory};
-use makepad_os_vmm::{hypervisor_factory, HvBackendKind, HypervisorBackend, MachineState, SnapError, VmTemplate, VmmError};
+use makepad_os_vmm::{hypervisor_factory, HvBackendKind, HvRamStats, HypervisorBackend, MachineState, SnapError, VmTemplate, VmmError};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -198,6 +198,17 @@ impl Shared {
     }
 }
 
+/// How a [`LinuxDevices::swap_disk`] starts for a build guest that is to swap to its first `bytes`
+/// bytes. The guest formats it when it mounts its target, and leaves a disk without this alone.
+pub fn swap_offer(bytes: u64) -> [u8; 16] {
+    let mut head = [0; 16];
+    head[..8].copy_from_slice(b"MKPSWAP1");
+    head[8..].copy_from_slice(&bytes.to_le_bytes());
+    head
+}
+#[cfg(target_os = "linux")]
+const _: () = assert!(makepad_agent_vm_init::boot::SWAP_LABEL == u64::from_le_bytes(*b"MKPSWAP1"));
+
 /// The build guest has no network device or host services besides the agent.
 /// Both machine types use the same VirtIO backends and workspace tag.
 pub struct BuildGuest {
@@ -234,7 +245,7 @@ impl BuildGuest {
             ..LinuxVmConfig::default()
         };
         let devices = LinuxDevices {
-            root_disk: Some(root), data_disk: Some(target),
+            root_disk: Some(root), data_disk: Some(target), swap_disk: None,
             fs: Some(Box::new(source.fs())), lease_fs: Some(Box::new(lease.fs())),
         };
         Self { config, devices }
@@ -328,6 +339,30 @@ fn check_disposable_devices(devices: &LinuxDevices) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a disposable VM needs a data disk and a workspace"));
     }
     Ok(())
+}
+
+/// Whether a clone could resume from the joined machine: it is still quiesced, and its one stream
+/// is the agent's.
+fn check_resumable(machine: &impl SmpBus, bridge: &VsockBridge) -> io::Result<()> {
+    if !machine.quiesced() {
+        return Err(io::Error::other("the template VM failed to quiesce"));
+    }
+    // A replacement connection, even reusing the same guest port, did
+    // not supply the TemplateReady that the freeze observed.
+    if bridge.stats().accepted != 1 {
+        return Err(vmm_error(VmmError::Snapshot(SnapError::Busy)));
+    }
+    machine.vsock().dev.device().saved_agent().map_err(|err| vmm_error(VmmError::Snapshot(err)))?;
+    Ok(())
+}
+
+/// Saves a machine whose threads are joined. The save completes each vCPU's last exit, and the
+/// device write that can follow may stop the machine or reset the agent's stream.
+fn save_template<B: SmpBus>(machine: &B, bridge: &VsockBridge, cpus: &mut [B::Cpu], now: u64) -> io::Result<B::State> {
+    check_resumable(machine, bridge)?;
+    let state = machine.save(cpus, now).map_err(vmm_error)?;
+    check_resumable(machine, bridge)?;
+    Ok(state)
 }
 
 fn transport(pipe: HostPipe) -> HostTransport {
@@ -445,16 +480,10 @@ impl<B: SmpBus> MakepadOsVmBackend<B> {
         }
         self.machine.quiesce();
         let mut cpus = self.join_threads();
-        if !self.machine.quiesced() || self.shared.state.load(Ordering::Acquire) == STATE_ERROR {
+        if self.shared.state.load(Ordering::Acquire) == STATE_ERROR {
             return Err(io::Error::other("the template VM failed to quiesce"));
         }
-        // A replacement connection, even reusing the same guest port, did
-        // not supply the TemplateReady that this worker observed.
-        if self.bridge.stats().accepted != 1 {
-            return Err(vmm_error(VmmError::Snapshot(SnapError::Busy)));
-        }
-        self.machine.vsock().dev.device().saved_agent().map_err(|err| vmm_error(VmmError::Snapshot(err)))?;
-        let state = self.machine.save(&mut cpus, self.shared.now()).map_err(vmm_error)?;
+        let state = save_template(&*self.machine, &self.bridge, &mut cpus, self.shared.now())?;
         drop(cpus);
         drop(self);
         let ram = backend.freeze().map_err(vmm_error)?;
@@ -558,6 +587,18 @@ impl<B: SmpBus> MakepadOsVmBackend<B> {
             STATE_ERROR => VmState::Error(lock(&self.shared.error).clone().unwrap_or_default()),
             _ => VmState::Stopped,
         }
+    }
+
+    /// The host RAM this VM holds, and what it was given. `None` on a hypervisor without demand
+    /// RAM, where the guest has all of it from the start.
+    pub fn ram_stats(&self) -> Option<HvRamStats> {
+        self.machine.ram_stats()
+    }
+
+    /// Asks the guest to do without `bytes` of its RAM, which then go back to the host. False
+    /// without a balloon. The guest may keep them, or take them back when it runs short.
+    pub fn set_balloon(&self, bytes: u64) -> bool {
+        self.machine.set_balloon(bytes)
     }
 
     /// Why the guest died, if it stopped on its own: a failed exit, or a shutdown or reset
@@ -759,6 +800,10 @@ mod tests {
         }
         assert_eq!(guest.config.device_slots(&guest.devices),
             [DeviceSlot::Vsock, DeviceSlot::Console, DeviceSlot::BlkRoot, DeviceSlot::BlkData, DeviceSlot::Fs, DeviceSlot::LeaseFs]);
+        // A swap disk comes last: the guest knows its target disk as /dev/vdb.
+        guest.devices.swap_disk = Some(disk());
+        assert_eq!(guest.config.device_slots(&guest.devices).last(), Some(&DeviceSlot::BlkSwap));
+        assert!(DeviceSlot::BlkSwap.gpa() > DeviceSlot::BlkData.gpa());
         assert!(!guest.devices.lease_fs.as_ref().unwrap().read_only());
         let fs = guest.devices.fs.as_mut().unwrap();
         assert!(fs.read_only());
@@ -797,7 +842,12 @@ mod tests {
         assert_eq!(hv.vcpus[0].regs_arm64.x[0], RAM_BASE + (4 << 20));
         assert!(vm.blk_root.unwrap().device().read_only());
         assert!(!vm.blk_data.unwrap().device().read_only());
-        assert!(vm.fs.is_some() && vm.lease_fs.is_some() && vm.console.is_some() && vm.net.is_none());
+        assert!(vm.fs.is_some() && vm.lease_fs.is_some() && vm.console.is_some() && vm.net.is_none() && vm.balloon.is_none());
+
+        let mut hv = arm_hv(1);
+        hv.ram_control = Some(Arc::new(makepad_os_vmm::MockRamControl::new(16 << 10)));
+        let vm = build().arm_machine(&mut hv, &arm_image(), None, smp::counter_hz(), &bridge).unwrap();
+        assert!(vm.balloon.is_some());
     }
 
     type GuestPort = makepad_os_vmm::machine::Port<makepad_os_vmm::virtio_vsock::VirtioVsockDevice>;
@@ -1031,6 +1081,46 @@ mod tests {
         check_restored_stream("arm-template", |guest, _| {
             guest.boot_arm(Box::new(arm_hv(4)), &arm_image(), None, None).unwrap()
         });
+    }
+
+    /// The write half of a string copy goes out while the machine is saved.
+    #[test]
+    fn a_guest_that_stops_or_drops_its_agent_during_the_save_leaves_no_template() {
+        use makepad_os_vmm::virtio_mmio::DeviceSlot;
+        let dir = scratch("makepados-save");
+        let kernel = std::fs::read(vm_config(&dir).images.kernel).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let cfg = LinuxVmConfig { ram_bytes: RamLayout::for_ram_bytes(256 << 20).total(), enable_net: false, ..LinuxVmConfig::default() };
+        let quiesce = Some("failed to quiesce");
+        // (reason, port or GPA, size, data): the hypervisor ABI's numbering
+        for (write, refused) in [
+            ((11, 0, 0, 0), None), // interrupted: no second half
+            ((2, 0x3F8, 1, 0x41), None),
+            ((2, 0x64, 1, 0xFE), quiesce),
+            ((2, 0x604, 2, 1 << 13), quiesce),
+            ((4, DeviceSlot::Vsock.gpa() + reg::STATUS, 4, 0), Some("Snapshot(Invalid)")),
+        ] {
+            let mut hv = MockHypervisor::new(1);
+            let (bridge, _agents) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
+            let machine = LinuxMachine::new_with_notify(&mut hv, &cfg, &kernel, None, LinuxDevices::default(), bridge.notifier()).unwrap();
+            let bsp = hv.vcpu(0).unwrap();
+            bsp.exits.resize(1, Default::default());
+            (bsp.exits[0].exit_reason, bsp.exits[0].gpa_or_port, bsp.exits[0].access_size) = (1, 0x3F8, 1);
+            bsp.completions.resize(1, Default::default());
+            let second = &mut bsp.completions[0];
+            (second.exit_reason, second.gpa_or_port, second.access_size, second.data) = write;
+            let (machine, mut cpus) = DeviceBus::split(machine, &mut hv).unwrap();
+            let _guest = GuestDriver::bring_up(machine.clone()).connect(PORT_AGENT);
+            bridge.pump(machine.vsock().dev.device_mut());
+            assert_eq!(cpus[0].run_active(|| 0).unwrap(), Some(VcpuStep::Continue));
+            machine.quiesce();
+            check_resumable(&*machine, &bridge).unwrap();
+            let saved = save_template(&*machine, &bridge, &mut cpus, 0).map(|_| ()).map_err(|err| err.to_string());
+            match refused {
+                None => assert_eq!(saved, Ok(()), "{write:x?}"),
+                Some(why) => assert!(saved.as_ref().is_err_and(|err| err.contains(why)), "{write:x?}: {saved:?}"),
+            }
+        }
     }
 
     fn check_restored_stream<B: SmpBus>(name: &str, boot: impl FnOnce(BuildGuest, VmConfig) -> MakepadOsVmBackend<B>) {

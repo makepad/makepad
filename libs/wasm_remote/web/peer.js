@@ -16,7 +16,7 @@
 		refused: ["This link has been used.", "It opens in one browser only. Make a new one on the device."],
 	};
 	const code = location.hash.slice(1), hint = RemoteLink.parseCode(code);
-	let keys, device, frame, port, build, current;
+	let keys, device, frame, port, build, current, threaded, single;
 
 	const saved = () => { try { return JSON.parse(sessionStorage.getItem("remote " + code)); } catch { return null; } };
 	const browser = () => {
@@ -61,23 +61,36 @@
 		});
 	}
 
-	function openFrame(archive) {
+	// A fresh frame. Resolves to whether the client can run worker threads in it.
+	function makeFrame() {
+		frame?.remove();
+		frame = document.createElement("iframe");
+		frame.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
+		frame.setAttribute("allow", "clipboard-write; fullscreen; autoplay; cross-origin-isolated");
+		frame.src = "sandbox.html";
 		return new Promise((done, no) => {
-			const channel = new MessageChannel(), old = frame;
-			frame = document.createElement("iframe");
-			frame.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
-			frame.setAttribute("allow", "clipboard-write; fullscreen; autoplay");
-			frame.src = "sandbox.html";
-			frame.onload = () => { frame.contentWindow.postMessage({archive, webgl2: !!old}, "*", [channel.port2]); };
+			const made = frame;
+			addEventListener("message", function up({source, data}) {
+				if (source !== made.contentWindow) return;
+				removeEventListener("message", up);
+				done(data.threads === true);
+			});
+			made.onload = () => setTimeout(no, 5000, Error("The app's frame could not start."));
+			document.body.prepend(made);
+		});
+	}
+
+	function openApp(archive, webgl2) {
+		return new Promise((done, no) => {
+			const channel = new MessageChannel();
+			frame.contentWindow.postMessage({archive, webgl2}, "*", [channel.port2]);
 			port = channel.port1;
 			port.onmessage = ({data}) => {
 				if (data.first) { V.hide(); frame.focus(); done(); }
 				else if (data.failed) no(Error(data.failed));
-				else if (data.webgl2) openFrame(archive).then(done, no);
+				else if (data.webgl2) makeFrame().then(() => openApp(archive, true)).then(done, no);
 				else current?.send(APP, data.channel, new Uint8Array(data.bytes));
 			};
-			old?.remove();
-			document.body.prepend(frame);
 		});
 	}
 	const up = on => port?.postMessage({channel: LINK, bytes: Uint8Array.of(on ? 1 : 0)});
@@ -122,7 +135,6 @@
 			if (!proved) throw Object.assign(Error("refused"), {reason: "refused"});
 			sessionStorage.setItem("remote " + code, JSON.stringify(device.saved));
 			V.title(status.app);
-			if (status.threaded) throw Error("This app's web client needs its local page.");
 			while (!status.ready) {
 				if (status.progress) V.building(status.progress);
 				else V.show("The web app is not available.", status.message || "", 0);
@@ -130,14 +142,17 @@
 				if (!status?.app) throw Error("The connection was lost.");
 			}
 			// A newer client than the one that runs here.
-			if (build && build !== status.build_id) return location.reload();
-			if (!build) {
-				const archive = await download(link, status.bundle);
+			const newer = s => { const now = threaded ? s.threaded : s.bundle; return now && !s.stale && now.build_id !== build; };
+			if (build && newer(status)) return location.reload();
+			while (!build) {
+				threaded = await makeFrame() && !single && !!status.threaded;
+				const bundle = threaded ? status.threaded : status.bundle, archive = await download(link, bundle);
 				V.show("Opening…", "", 1);
-				await openFrame(archive);
-				build = status.build_id;
+				// A threaded client that does not start here leaves the page to the other one.
+				try { await openApp(archive, false); } catch (error) { if (!threaded) throw error; single = true; continue; }
+				build = bundle.build_id;
 			}
-			link.status = s => { if (s.ready && !s.stale && s.build_id !== build) location.reload(); else V.note(s.updating ? "Updating the web app…" : ""); };
+			link.status = s => { if (newer(s)) location.reload(); else V.note(s.updating ? "Updating the web app…" : ""); };
 			current = link;
 			await link.send(READY, 0, new Uint8Array(0));
 			up(true);

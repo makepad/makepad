@@ -136,7 +136,15 @@ impl OrientedBox {
         self.local_dir(p - self.center)
     }
 
-    fn local_dir(&self, d: Vec3f) -> Vec3f {
+    pub fn center(&self) -> Vec3f { self.center }
+
+    pub fn half(&self) -> Vec3f { self.half }
+
+    /// The world direction of `d`, given along the box's axes.
+    pub fn world_dir(&self, d: Vec3f) -> Vec3f { self.axis_x * d.x + self.axis_y * d.y + self.axis_z * d.z }
+
+    /// A world direction along the box's axes.
+    pub fn local_dir(&self, d: Vec3f) -> Vec3f {
         vec3f(d.dot(self.axis_x), d.dot(self.axis_y), d.dot(self.axis_z))
     }
 
@@ -221,9 +229,12 @@ impl BoxBvh {
 
     /// The nearest box entered from outside at `0 <= t <= tmax`. A box the ray starts in is not
     /// hit, so a ray leaving a detailed surface passes the box that stands in for it.
-    pub fn trace(&self, ro: Vec3f, rd: Vec3f, tmax: f32) -> Option<BoxHit> {
+    pub fn trace(&self, ro: Vec3f, rd: Vec3f, tmax: f32) -> Option<BoxHit> { self.trace_in(&self.nodes, ro, rd, tmax) }
+
+    /// [`Self::trace`] over `nodes`, this tree's own in another order ([`crate::nodes_facing`]).
+    pub fn trace_in(&self, nodes: &[FlatNode], ro: Vec3f, rd: Vec3f, tmax: f32) -> Option<BoxHit> {
         let mut hit = None;
-        walk(&self.nodes, &RayPrep::new(ro, rd), tmax, |leaf, limit| self.nearest(ro, rd, leaf, limit, &mut hit));
+        walk(nodes, &RayPrep::new(ro, rd), tmax, |leaf, limit| self.nearest(ro, rd, leaf, limit, &mut hit));
         hit
     }
 
@@ -361,6 +372,36 @@ mod tests {
             if hit.is_some() { hits += 1 } else { misses += 1 }
         }
         assert!(hits > 500 && misses > 100, "{hits} hits, {misses} misses");
+    }
+
+    /// Every order finds the same boxes, and the one that faces the ray visits fewer nodes.
+    #[test]
+    fn a_tree_that_faces_the_ray_finds_the_same_in_fewer_steps() {
+        let bvh = BoxBvh::build(&city(4096));
+        let steps = |nodes: &[FlatNode], ro: Vec3f, rd: Vec3f| {
+            let (ray, mut limit, mut i, mut n) = (RayPrep::new(ro, rd), 600.0, 0, 0);
+            while let Some(nd) = nodes.get(i) {
+                n += 1;
+                let meets = ray.meets_node(nd, 0.0, limit);
+                if meets && nd.code < 0.0 {
+                    let first = nd.skip as usize;
+                    limit = bvh.nearest(ro, rd, first..first + (0.0 - nd.code) as usize, limit, &mut None);
+                }
+                i = if meets || nd.code < 0.0 { i + 1 } else { nd.skip as usize };
+            }
+            n
+        };
+        let sign = |v: f32| if v < 0.0 { -1.0 } else { 1.0 };
+        let (mut plain, mut facing) = (0, 0);
+        for (ro, rd) in city_rays(800) {
+            let nodes = crate::nodes_facing(&bvh.nodes, sign(rd.x), sign(rd.z));
+            assert_eq!(nodes.len(), bvh.nodes.len());
+            assert_eq!(bvh.trace_in(&nodes, ro, rd, 600.0).map(|h| h.t), bvh.trace(ro, rd, 600.0).map(|h| h.t), "{ro:?} {rd:?}");
+            plain += steps(&bvh.nodes, ro, rd);
+            facing += steps(&nodes, ro, rd);
+        }
+        eprintln!("nodes visited: {plain} in one order, {facing} facing the ray");
+        assert!(facing * 10 < plain * 9, "{facing} of {plain}");
     }
 
     #[test]

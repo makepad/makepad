@@ -41,7 +41,7 @@ fn every_program_compiles_for_every_backend() {
 
 fn recipe(nodes: Vec<Node>, height: usize, roughness: usize, alpha: Option<usize>, normal_strength: f32) -> Program {
     let base_color = nodes.len() - 1;
-    Program { size: 0, seed: 1, nodes, outputs: Some(Outputs { base_color, height, roughness, alpha, normal_strength }) }
+    Program { size: 0, seed: 1, nodes, outputs: Some(Outputs { base_color, height, roughness, alpha, normal_strength }), ageing: [0.0; 4] }
 }
 fn ramp(a: usize) -> Node { Node::Colorize { a, ramp: vec![(0.05, [0.22, 0.16, 0.12]), (0.4, [0.55, 0.42, 0.3]), (0.7, [0.66, 0.6, 0.5]), (1.0, [0.9, 0.86, 0.8])] } }
 fn cells(kind: Cells, seed: u32, channel: Channel) -> Node { Node::Cells { kind, count: [4, 8], gap: 0.06, bevel: 0.4, jitter: 0.3, seed, channel } }

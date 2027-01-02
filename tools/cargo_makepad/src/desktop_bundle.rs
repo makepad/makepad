@@ -30,6 +30,10 @@
 //! bar, for an app another app starts.
 //! The icon override is relative to the command's working directory. The display name stays
 //! intact in metadata and launcher entries; reserved filename characters become `-` on disk.
+//! The bundled executable is stripped; the one in the target directory keeps its symbols for crash
+//! reports (`--keep-symbols` ships them). `--lto=thin` or `--lto=fat` optimises it as a whole at
+//! the link: faster on the whole, though a hot loop can come out slower, so time the app's own.
+//! Fat is also the smallest, for a link several times as long.
 //! Cargo arguments, including `--message-format=json-render-diagnostics`, pass through to
 //! the build; `[cargo-makepad] building`, `bundling`, `installing` and `installed:` mark stages.
 //!
@@ -58,7 +62,7 @@
 use crate::desktop::{codesign_path, resolve_codesign_identity};
 use crate::font_assets::{is_font_path, FontAssetManifest, FontPackage};
 use crate::makepad_shell::shell_env_cap;
-use crate::utils::{get_build_crate_from_args, get_crate_dep_dirs, get_crate_dir, get_package_binary_name, get_profile_from_args, get_target_from_args};
+use crate::utils::{get_build_crate_from_args, get_crate_dep_dirs, get_crate_dir, get_package_binary_name, get_profile_from_args, get_target_from_args, strip_shipped};
 use makepad_toml_parser::{parse_toml, Toml};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,6 +81,10 @@ struct BundleOptions {
     cert: Option<String>,
     adhoc: bool,
     agent: bool,
+    /// `--keep-symbols`: the bundled executable is the built one, symbols and all.
+    keep_symbols: bool,
+    /// `--lto=<off|thin|fat>`; by default the Cargo profile's own.
+    lto: Option<String>,
 }
 
 /// The app's manifest metadata with any command-line overrides applied.
@@ -128,6 +136,7 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
     let status = Command::new("cargo")
         .arg("build")
         .args(&cargo_args)
+        .args(lto_config(&profile, options.lto.as_deref()))
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("MAKEPAD_PACKAGE_DIR", "resources")
         .env("MAKEPAD_BUNDLE_NAME", &meta.name)
@@ -151,7 +160,8 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
         let app_dir = out_dir.join(&file_name);
         let stage = out_dir.join(format!(".{file_name}.staging"));
         remove_dir_if_present(&stage)?;
-        assemble_dir(&stage, &built, &exe_name, &binary_name, &build_crate, &crate_dir, &target_dir, &meta)?;
+        assemble_dir(&stage, &built, &exe_name, &binary_name, &build_crate, &crate_dir, &target_dir, &cargo_args, &meta)?;
+        if !options.keep_symbols { strip_shipped(&stage.join(&exe_name), &built, false)?; }
         replace_dir(&stage, &app_dir, &meta.identifier)?;
         println!("[cargo-makepad] app folder: {}", app_dir.display());
         if let Some(dir) = options.install {
@@ -166,7 +176,9 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
     let app_dir = out_dir.join(format!("{}.app", file_title(&meta.name)));
     let stage = out_dir.join(format!(".{}.app.staging", file_title(&meta.name)));
     remove_dir_if_present(&stage)?;
-    assemble(&stage, &built, &binary_name, &build_crate, &crate_dir, &target_dir, &meta)?;
+    assemble(&stage, &built, &binary_name, &build_crate, &crate_dir, &target_dir, &cargo_args, &meta)?;
+    // Before signing: a signature covers the bytes that ship.
+    if !options.keep_symbols { strip_shipped(&stage.join("Contents/MacOS").join(&binary_name), &built, false)?; }
 
     let identity = if options.adhoc {
         "-".to_string()
@@ -193,6 +205,16 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
         println!("[cargo-makepad] installed: {}", installed.display());
     }
     Ok(())
+}
+
+/// The Cargo profile's settings under `--lto=`. LTO wants whole crates: one codegen unit each,
+/// not built incrementally. Panics keep unwinding: thread pools, script calls and the browser's
+/// JITs catch them.
+fn lto_config(profile: &str, lto: Option<&str>) -> Vec<String> {
+    let Some(lto) = lto else { return Vec::new() };
+    let mut settings = vec![format!("lto=\"{lto}\"")];
+    if lto != "off" { settings.extend(["codegen-units=1".to_string(), "incremental=false".to_string()]); }
+    settings.into_iter().flat_map(|s| ["--config".to_string(), format!("profile.{profile}.{s}")]).collect()
 }
 
 fn parse_options(args: &[String]) -> Result<(BundleOptions, Vec<String>), String> {
@@ -223,6 +245,11 @@ fn parse_options(args: &[String]) -> Result<(BundleOptions, Vec<String>), String
             options.adhoc = true;
         } else if arg == "--agent" {
             options.agent = true;
+        } else if arg == "--keep-symbols" {
+            options.keep_symbols = true;
+        } else if let Some(lto) = arg.strip_prefix("--lto=") {
+            if !matches!(lto, "off" | "thin" | "fat") { return Err(format!("--lto={lto}: off, thin or fat")); }
+            options.lto = Some(lto.to_string());
         } else {
             cargo_args.push(arg.clone());
         }
@@ -323,7 +350,7 @@ fn bundle_meta_from(toml: &makepad_toml_parser::TomlDocument, crate_dir: &Path, 
 }
 
 /// Build the whole bundle at `stage`.
-fn assemble(stage: &Path, built: &Path, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, meta: &BundleMeta) -> Result<(), String> {
+fn assemble(stage: &Path, built: &Path, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, cargo_args: &[String], meta: &BundleMeta) -> Result<(), String> {
     let contents = stage.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -332,7 +359,7 @@ fn assemble(stage: &Path, built: &Path, binary_name: &str, build_crate: &str, cr
 
     let exe = macos.join(binary_name);
     fs::copy(built, &exe).map_err(|e| format!("cannot copy {} into the bundle: {e}", built.display()))?;
-    let map = copy_resources(&resources, built, binary_name, build_crate, crate_dir, target_dir)?;
+    let map = copy_resources(&resources, built, binary_name, build_crate, crate_dir, target_dir, cargo_args)?;
     let map_name = format!("{binary_name}.makepad-package-paths");
     fs::write(resources.join(&map_name), map).map_err(|e| format!("cannot write the package map: {e}"))?;
     symlink(&format!("../Resources/{map_name}"), &macos.join(&map_name))?;
@@ -349,13 +376,13 @@ fn assemble(stage: &Path, built: &Path, binary_name: &str, build_crate: &str, cr
 /// Every crate's resources (and only the fonts the binary declares) into
 /// `resources/<crate>/`; returns the package map's text (crate name →
 /// `resources/<crate>`, relative to the executable's folder).
-fn copy_resources(resources: &Path, built: &Path, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path) -> Result<String, String> {
+fn copy_resources(resources: &Path, built: &Path, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, cargo_args: &[String]) -> Result<String, String> {
     // Every crate's resources, and only the fonts the binary declares.
     let manifest = FontAssetManifest::from_native_file(built)?;
     let mut fonts = FontPackage::new(&manifest);
     let host = host_triple()?;
     let mut crates: Vec<(String, PathBuf)> = vec![(build_crate.to_string(), crate_dir.to_path_buf())];
-    let mut deps: Vec<(String, PathBuf)> = get_crate_dep_dirs(build_crate, target_dir, &host).into_iter().collect();
+    let mut deps: Vec<(String, PathBuf)> = get_crate_dep_dirs(build_crate, target_dir, &host, cargo_args).into_iter().collect();
     deps.sort();
     crates.extend(deps);
     // (the name its resource paths carry, its package's), for each crate that has resources
@@ -421,12 +448,12 @@ fn package_map(mapped: &[(String, String)], build: &str, binary: &str) -> String
 ///   .makepad-bundle                     the identifier (a reinstall replaces only its own)
 /// ```
 #[allow(clippy::too_many_arguments)]
-fn assemble_dir(stage: &Path, built: &Path, exe_name: &str, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, meta: &BundleMeta) -> Result<(), String> {
+fn assemble_dir(stage: &Path, built: &Path, exe_name: &str, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, cargo_args: &[String], meta: &BundleMeta) -> Result<(), String> {
     let resources = stage.join("resources");
     fs::create_dir_all(&resources).map_err(|e| format!("cannot create {}: {e}", resources.display()))?;
     let exe = stage.join(exe_name);
     fs::copy(built, &exe).map_err(|e| format!("cannot copy {} into the folder: {e}", built.display()))?;
-    let map = copy_resources(&resources, built, binary_name, build_crate, crate_dir, target_dir)?;
+    let map = copy_resources(&resources, built, binary_name, build_crate, crate_dir, target_dir, cargo_args)?;
     fs::write(stage.join(format!("{exe_name}.makepad-package-paths")), map).map_err(|e| format!("cannot write the package map: {e}"))?;
     if let Some(icon) = &meta.icon {
         if !icon.is_file() { return Err(format!("icon {} does not exist", icon.display())); }
@@ -751,6 +778,18 @@ mod tests {
         assert_eq!(cargo, vec!["-p".to_string(), "makepad-app-task".to_string()]);
         let args: Vec<String> = ["--adhoc", "--cert=X"].iter().map(|s| s.to_string()).collect();
         assert!(parse_options(&args).is_err());
+    }
+
+    #[test]
+    fn lto_is_asked_for_and_builds_whole_crates() {
+        let args: Vec<String> = ["-p", "clock", "--lto=thin", "--keep-symbols"].iter().map(|s| s.to_string()).collect();
+        let (options, cargo) = parse_options(&args).unwrap();
+        assert!(options.keep_symbols);
+        assert_eq!(cargo, ["-p", "clock"]);
+        assert_eq!(lto_config("release", options.lto.as_deref()), ["--config", "profile.release.lto=\"thin\"", "--config", "profile.release.codegen-units=1", "--config", "profile.release.incremental=false"]);
+        assert_eq!(lto_config("small", Some("off")), ["--config", "profile.small.lto=\"off\""]);
+        assert!(lto_config("release", None).is_empty());
+        assert!(parse_options(&["--lto=max".to_string()]).is_err());
     }
 
     #[test]

@@ -169,6 +169,7 @@ Originally, this crate was literally just a safe wrapper function around the
 `memchr` function from `libc`.)
 */
 
+#![cfg_attr(relax, relax(hot))]
 #![deny(missing_docs)]
 #![no_std]
 // It's just not worth trying to squash all dead code warnings. Pretty

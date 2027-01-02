@@ -153,6 +153,7 @@ pub fn handle_apple(args: &[String]) -> Result<(), String> {
                 &result.build_dir,
                 apple_target,
                 &result.font_manifest,
+                &args[1..],
             )?;
             Ok(())
         }

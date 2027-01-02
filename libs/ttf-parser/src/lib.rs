@@ -32,6 +32,7 @@ Font parsing starts with a [`Face`].
 - Most of numeric casts are checked.
 */
 
+#![cfg_attr(relax, relax(hot))]
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

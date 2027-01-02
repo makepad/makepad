@@ -40,7 +40,11 @@ fn unpack(archive: &Path, dest: &Path) -> io::Result<()> {
     let stage = parent.join(format!(".unpacking-{}", std::process::id()));
     fs::create_dir(&stage)?;
     let extract = || {
-        relax_base::tar::unpack_archive(file, &stage)?;
+        if makepad_tree_bundle::is_bundle(archive)? {
+            makepad_tree_bundle::unpack(file, &stage)?;
+        } else {
+            relax_base::tar::unpack_archive(file, &stage)?;
+        }
         fs::rename(&stage, dest)
     };
     match extract() {
@@ -107,6 +111,35 @@ mod tests {
         unpack(&archive, &home).unwrap();
         assert_eq!(fs::read(target.join("key")).unwrap(), b"one");
         assert_eq!(fs::read(home.join("key")).unwrap(), b"two");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_unpacks_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("build-bundle-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (archive, target) = (dir.join("archive"), dir.join("inputs/item"));
+        let mut bundle = makepad_tree_bundle::Writer::new(Vec::new()).unwrap();
+        bundle.dir("bin", 0o755).unwrap();
+        bundle.file("bin/tool", 0o755, 4, &b"seed"[..]).unwrap();
+        let bundle = bundle.finish().unwrap();
+        let mut flipped = bundle.clone();
+        flipped[bundle.len() - 1] ^= 1;
+        // the same bundle with `bin/tool` renamed to a path outside it, its content checksum kept true
+        let start = makepad_tree_bundle::MAGIC.len();
+        let mut content = makepad_lz4::frame_decompress(&bundle[start..]).unwrap();
+        let name = content.windows(8).position(|w| w == b"bin/tool").unwrap();
+        content[name..name + 8].copy_from_slice(b"../../up");
+        let escape = [&bundle[..start], &makepad_lz4::frame_compress(&content)].concat();
+        for bad in [&bundle[..bundle.len() - 5], &flipped, &escape] {
+            fs::write(&archive, bad).unwrap();
+            assert!(unpack(&archive, &target).is_err());
+            assert_eq!(fs::read_dir(dir.join("inputs")).unwrap().count(), 0, "nothing published, no stage left");
+            assert!(!dir.join("up").exists());
+        }
+        fs::write(&archive, &bundle).unwrap();
+        unpack(&archive, &target).unwrap();
+        assert_eq!(fs::read(target.join("bin/tool")).unwrap(), b"seed");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

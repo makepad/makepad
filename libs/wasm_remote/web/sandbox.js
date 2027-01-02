@@ -13,3 +13,4 @@ addEventListener("message", async ({data: {archive, webgl2}, ports: [port], sour
 		});
 	} catch (error) { port.postMessage({failed: String(error?.message || error)}); }
 }, {once: true});
+parent.postMessage({threads: WasmRemote.threads()}, "*");

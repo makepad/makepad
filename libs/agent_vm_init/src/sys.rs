@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::raw::{c_int, c_ulong};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -20,6 +20,16 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
     fn shutdown(fd: c_int, how: c_int) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn dup2(from: c_int, to: c_int) -> c_int;
+}
+
+/// Takes this process's standard input: the programs it starts find an empty one.
+pub fn take_stdin() -> io::Result<OwnedFd> {
+    let own = io::stdin().as_fd().try_clone_to_owned()?;
+    let null = File::open("/dev/null")?;
+    // SAFETY: dup2 takes two integers. Descriptor 0 is std's, which never closes it.
+    check(unsafe { dup2(null.as_raw_fd(), 0) })?;
+    Ok(own)
 }
 
 /// `struct pollfd`.
@@ -303,19 +313,24 @@ pub fn die_of_sigpipe() -> ! {
 /// holds reach its server (the soft VM's workspace) before the host reads
 /// it. Linux `syncfs`; elsewhere an `fsync` of `path` itself.
 pub fn syncfs_path(path: &std::path::Path) -> io::Result<()> {
-    let dir = File::open(path)?;
+    syncfs(&File::open(path)?)
+}
+
+/// [`syncfs_path`] for the file system of an open file. On Linux it also tells of writes that
+/// failed since the file was opened.
+pub fn syncfs(file: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         extern "C" {
             fn syncfs(fd: c_int) -> c_int;
         }
-        // SAFETY: syncfs takes a descriptor `dir` owns for the call.
-        check(unsafe { syncfs(dir.as_raw_fd()) })?;
+        // SAFETY: syncfs takes a descriptor `file` owns for the call.
+        check(unsafe { syncfs(file.as_raw_fd()) })?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        dir.sync_all()
+        file.sync_all()
     }
 }
 
@@ -333,7 +348,7 @@ pub fn clock_moves_forward(now_ns: u64, epoch_ns: u64) -> bool {
 /// A file over a raw descriptor this module just created.
 #[cfg(target_os = "linux")]
 fn file_from_fd(fd: c_int) -> File {
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::FromRawFd;
     // SAFETY: `fd` is a descriptor the caller just got from the kernel and
     // owns; nothing else closes it.
     File::from(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -363,6 +378,8 @@ mod linux {
         fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
         fn reboot(cmd: c_int) -> c_int;
         fn sync();
+        fn swapon(path: *const c_char, flags: c_int) -> c_int;
+        fn sysconf(name: c_int) -> std::os::raw::c_long;
     }
 
     const AF_INET: c_int = 2;
@@ -379,11 +396,16 @@ mod linux {
     const LINUX_REBOOT_CMD_POWER_OFF: c_int = 0x4321_fedc;
     /// `mount(2)` flag: mount read-only.
     pub const MS_RDONLY: c_ulong = 1;
+    /// `mount(2)` flag: change the flags of a mounted file system.
+    pub const MS_REMOUNT: c_ulong = 32;
     /// `_IOW('R', 0x03, int[2])`: credit entropy to the kernel pool.
     const RNDADDENTROPY: c_ulong = 0x4008_5203;
     /// `_IO('R', 0x07)`: reseed the CRNG from the pool now.
     const RNDRESEEDCRNG: c_ulong = 0x5207;
     const CLOCK_REALTIME: c_int = 0;
+    const SC_PAGESIZE: c_int = 30;
+    /// `_IO(0x12, 97)`, on arm64 and x86-64 alike.
+    const BLKFLSBUF: c_ulong = 0x1261;
 
     /// The `long` of the kernel's `struct timespec` and `struct timex`: 64
     /// bits on 64-bit Linux and on x32 (32-bit pointers, 64-bit fields), 32
@@ -417,6 +439,20 @@ mod linux {
         CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in a path"))
     }
 
+    /// Kills the process `pid`, whoever started it. Only PID 1 may: elsewhere it could end the
+    /// caller's own session.
+    pub fn end_process(pid: i32) -> io::Result<()> {
+        if std::process::id() != 1 || pid <= 1 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "only PID 1 ends other processes"));
+        }
+        // SAFETY: kill takes two integers; `pid` is above 1, a single process.
+        match check(unsafe { super::kill(pid, makepad_agent_vm_proto::SIGKILL) }) {
+            // ESRCH: it has ended.
+            Err(e) if e.raw_os_error() != Some(3) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// `mount(2)` with no flags: `source` of type `fstype` onto `target`.
     pub fn mount_fs(source: &str, target: &str, fstype: &str, data: Option<&str>) -> io::Result<()> {
         mount_fs_with_flags(source, target, fstype, 0, data)
@@ -438,6 +474,31 @@ mod linux {
         // SAFETY: every pointer is a NUL-terminated string that lives across
         // the call, or null for the optional data.
         check(unsafe { mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data_ptr) })?;
+        Ok(())
+    }
+
+    /// The kernel's page size: 4 KiB on x86-64, up to 64 KiB on arm64.
+    pub fn page_size() -> io::Result<usize> {
+        // SAFETY: sysconf takes one integer.
+        match unsafe { sysconf(SC_PAGESIZE) } {
+            n if n > 0 => Ok(n as usize),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Drops what the kernel has cached of the block device `disk`, once written out. Needs
+    /// `CAP_SYS_ADMIN`.
+    pub fn flush_block_cache(disk: &File) -> io::Result<()> {
+        // SAFETY: BLKFLSBUF takes no argument.
+        check(unsafe { ioctl(disk.as_raw_fd(), BLKFLSBUF, 0 as c_int) })?;
+        Ok(())
+    }
+
+    /// `swapon(2)`: the kernel pages to the formatted device at `path` from now on.
+    pub fn swap_on(path: &str) -> io::Result<()> {
+        let path = cstring(path)?;
+        // SAFETY: `path` is a NUL-terminated string that lives across the call.
+        check(unsafe { swapon(path.as_ptr(), 0) })?;
         Ok(())
     }
 

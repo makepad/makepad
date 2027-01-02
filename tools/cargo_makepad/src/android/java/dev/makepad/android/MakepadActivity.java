@@ -319,7 +319,7 @@ class MakepadSystemInsets {
     //
     // The system-bar + display-cutout insets describe bands at the *window*
     // edges. When the window is not edge-to-edge (the default below Android 15
-    // / API 35, where targetSdk-35 edge-to-edge enforcement does not apply),
+    // / API 35, where targetSdk-35+ edge-to-edge enforcement does not apply),
     // the framework already lays our content out *inside* the system bars, so
     // the surface does not overlap them at all. Reporting the raw window-edge
     // insets there would pad the content twice — once by the OS, once by
@@ -472,6 +472,8 @@ class MakepadSurface
     private int mReturnKeyType = RETURN_KEY_DEFAULT;
     private boolean mIsMultiline = true;
     private boolean mIsSecure = false;
+    // Enter on a hardware keyboard submits a multiline field.
+    private boolean mSubmitOnEnter = false;
 
     // Package-private getters for MakepadInputConnection to access shared state
     Editable getEditable() {
@@ -484,6 +486,69 @@ class MakepadSurface
 
     boolean isMultiline() {
         return mIsMultiline;
+    }
+
+    // Rust's copy of the text has a composition too. An IME also marks text it did not type (the
+    // word at the caret, with setComposingRegion), which Rust is not told of.
+    boolean mIsRustComposing = false;
+
+    // The IME is composing text that Rust shows as a composition. Ending any other composing span
+    // changes nothing in Rust, so sending it our copy of the text could undo an edit it just made.
+    boolean isComposing() {
+        return mIsRustComposing && BaseInputConnection.getComposingSpanStart(mEditable) >= 0;
+    }
+
+    static boolean isEnterKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+    }
+
+    // Whether an Enter adds a line instead of submitting, as Rust's TextInput decides it: a soft
+    // keyboard's Enter always does in a multiline field, which its user submits with a button.
+    boolean addsLine(KeyEvent enter) {
+        if (!mIsMultiline) {
+            return false;
+        }
+        InputDevice device = enter.getDevice();
+        boolean isPhysical = device != null && !device.isVirtual();
+        boolean submits = enter.isCtrlPressed() || (mSubmitOnEnter && enter.hasNoModifiers());
+        return !(isPhysical && submits);
+    }
+
+    // We took the Escape that is down now, so its repeats and its up are ours too.
+    private boolean mHasTakenEscape = false;
+    // The last submitting Enter that went to the IME, until it comes back in some form.
+    private KeyEvent mSubmittingEnter = null;
+    // An IME answers a key within milliseconds; a line break later than this is its own.
+    private static final long SUBMITTING_ENTER_MS = 1000;
+
+    // Hardware keys on their way to the IME.
+    @Override
+    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        boolean isDown = event.getAction() == KeyEvent.ACTION_DOWN;
+        // An IME may hide itself on Escape and keep the key from the app. While it composes the
+        // key is its own: it cancels the composition.
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (isDown && event.getRepeatCount() == 0) {
+                mHasTakenEscape = !isComposing();
+            }
+            if (mHasTakenEscape) {
+                return onKey(this, keyCode, event);
+            }
+        }
+        // Some IMEs turn a hardware Enter into a line break, which no longer says what key it was.
+        if (isDown && isEnterKey(keyCode)) {
+            mSubmittingEnter = addsLine(event) ? null : event;
+        }
+        return super.onKeyPreIme(keyCode, event);
+    }
+
+    // The submitting Enter that a line break the IME commits now stands for, or null.
+    KeyEvent takeSubmittingEnter() {
+        KeyEvent enter = mSubmittingEnter;
+        mSubmittingEnter = null;
+        boolean isRecent = enter != null
+            && SystemClock.uptimeMillis() - enter.getEventTime() < SUBMITTING_ENTER_MS;
+        return isRecent ? enter : null;
     }
 
     // The X,Y coordinates and pointer ID of the most recent ACTION_DOWN touch.
@@ -511,6 +576,9 @@ class MakepadSurface
         setOnTouchListener(this);
         setOnKeyListener(this);
         setOnLongClickListener(this);
+        // The view would vibrate for every long click, also one no widget answers: the app plays
+        // its own feedback (`cx.haptic_feedback`) for those it does.
+        setHapticFeedbackEnabled(false);
 
         Selection.setSelection(mEditable, 0, 0);
     }
@@ -640,8 +708,7 @@ class MakepadSurface
             MakepadNative.surfaceOnLongClick(latestDownTouchX, latestDownTouchY, latestDownTouchPointerId, timeMillis);
         }
 
-        // Returning true here indicates that we have handled the long click event,
-        // which triggers the haptic feedback (vibration motor) to buzz.
+        // The long click is handled: no click follows when the finger lifts.
         return true;
     }
 
@@ -694,9 +761,12 @@ class MakepadSurface
             boolean editsText = !KeyEvent.isModifierKey(keyCode) && !event.isSystem()
                 && keyCode != KeyEvent.KEYCODE_CAPS_LOCK && keyCode != KeyEvent.KEYCODE_NUM_LOCK
                 && keyCode != KeyEvent.KEYCODE_SCROLL_LOCK;
-            if (editsText && mInputConnection != null
-                    && BaseInputConnection.getComposingSpanStart(mEditable) >= 0) {
+            if (editsText && mInputConnection != null && isComposing()) {
                 mInputConnection.finishComposingText();
+            }
+            if (isEnterKey(keyCode)) {
+                // the IME passed it on as it is
+                mSubmittingEnter = null;
             }
             int metaState = event.getMetaState();
             boolean isRepeat = event.getRepeatCount() > 0;
@@ -895,7 +965,7 @@ class MakepadSurface
     // (configureKeyboard restarts the input only when the mode was not none already).
     void releaseInputMode() {
         configureKeyboard(INPUT_MODE_NONE, mAutocapitalize, mAutocorrect, mReturnKeyType,
-                          mIsMultiline, mIsSecure);
+                          mIsMultiline, mIsSecure, mSubmitOnEnter);
     }
 
     void takeImeStateFrom(MakepadSurface previous) {
@@ -909,11 +979,14 @@ class MakepadSurface
         mReturnKeyType = previous.mReturnKeyType;
         mIsMultiline = previous.mIsMultiline;
         mIsSecure = previous.mIsSecure;
+        mSubmitOnEnter = previous.mSubmitOnEnter;
     }
 
     // Configure keyboard settings - called from Rust before showing keyboard
     public void configureKeyboard(int inputMode, int autocapitalize, int autocorrect,
-                                  int returnKeyType, boolean isMultiline, boolean isSecure) {
+                                  int returnKeyType, boolean isMultiline, boolean isSecure,
+                                  boolean submitOnEnter) {
+        // (submitOnEnter is ours alone: the IME is told nothing of it, so it needs no restart)
         boolean changed = (mInputMode != inputMode || mAutocapitalize != autocapitalize ||
                           mAutocorrect != autocorrect || mReturnKeyType != returnKeyType ||
                           mIsMultiline != isMultiline || mIsSecure != isSecure);
@@ -924,6 +997,7 @@ class MakepadSurface
         mReturnKeyType = returnKeyType;
         mIsMultiline = isMultiline;
         mIsSecure = isSecure;
+        mSubmitOnEnter = submitOnEnter;
 
         // A changed config restarts the input, so the IME asks for a connection again: this also
         // gives a text field its first connection after INPUT_MODE_NONE had none, and takes the
@@ -961,6 +1035,7 @@ class MakepadSurface
         selStart = Math.max(0, Math.min(selStart, textLen));
         selEnd = Math.max(selStart, Math.min(selEnd, textLen));
         boolean hasComposition = composingStart >= 0 && composingEnd >= composingStart;
+        mIsRustComposing = hasComposition;
         if (hasComposition) {
             composingStart = Math.max(0, Math.min(composingStart, textLen));
             composingEnd = Math.max(composingStart, Math.min(composingEnd, textLen));
@@ -2086,9 +2161,13 @@ public class MakepadActivity
     }
 
     // What an intent asks the app to open, as Event::AppOpen: an ACTION_VIEW
-    // URI (a file: URI as its path) or ACTION_SEND text (a shared link).
+    // URI (a file: URI as its path) or ACTION_SEND text (a shared link). The
+    // Rust handler registered for its action gets it as well.
     private void deliverAppOpenIntent(Intent intent, boolean atLaunch) {
         if (intent == null) return;
+        // Reopened from the recents list: Android repeats the intent that first started the task.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        MakepadBackground.onMainActivityIntent(this, intent);
         String action = intent.getAction();
         String item = null;
         boolean isPath = false;
@@ -2811,7 +2890,7 @@ public class MakepadActivity
 
     // Edge to edge: the surface draws behind the status bar, the navigation /
     // gesture bar and the display cutout, whatever the Android version (from
-    // Android 15 with targetSdk 35 the system enforces it; below that this
+    // Android 15 with targetSdk 35+ the system enforces it; below that this
     // makes older systems behave the same). The bars are transparent and
     // unscrimmed, so the app's own background shows through them, and the
     // bar + cutout insets reach Cx as safe-area insets
@@ -2998,13 +3077,14 @@ public class MakepadActivity
     // Configure keyboard settings before showing - called from Rust
     public void configureKeyboard(final int keyboardType, final int autocapitalize,
                                    final int autocorrect, final int returnKeyType,
-                                   final boolean isMultiline, final boolean isSecure) {
+                                   final boolean isMultiline, final boolean isSecure,
+                                   final boolean submitOnEnter) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (view != null) {
                     view.configureKeyboard(keyboardType, autocapitalize, autocorrect,
-                                          returnKeyType, isMultiline, isSecure);
+                                          returnKeyType, isMultiline, isSecure, submitOnEnter);
                 }
             }
         });
@@ -3043,7 +3123,7 @@ public class MakepadActivity
                 } else {
                     // Hiding the IME via the legacy InputMethodManager
                     // .hideSoftInputFromWindow() is unreliable on modern Android:
-                    // with an edge-to-edge window (targetSdk 35) and on
+                    // with an edge-to-edge window (targetSdk 35+) and on
                     // OEM-customized builds (e.g. OxygenOS / OnePlus) the request
                     // is silently dropped and the keyboard stays up. The
                     // WindowInsetsController.hide(ime()) path is the canonical

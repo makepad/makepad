@@ -3,7 +3,7 @@
 //! repeating tile. It is measured per vertex, by tracing a piece's mesh
 //! against itself, and a material multiplies its streak and damp noise by it.
 //!
-//! Worker-thread work, about 40 short rays a vertex. +Y is up.
+//! Worker-thread work, about 40 short rays a point. +Y is up.
 
 use crate::evaluate::{for_each_mut, Run};
 use makepad_csg_math::{dvec3, Vec3d};
@@ -21,7 +21,21 @@ pub struct PlacementAgeing {
     pub runoff_from_above: f32,
     /// How enclosed the point is by geometry close by: 0 on an open face.
     pub crevice: f32,
+    /// How near a wall is to what splashes it: 1 on the ground or a ledge
+    /// below, 0 at [`SPLASH_REACH`] over it. Where the mesh has nothing below,
+    /// its own lowest point is the ground. 0 on level surfaces.
+    pub foot: f32,
 }
+
+impl PlacementAgeing {
+    /// The four as a vertex carries them.
+    pub fn to_bytes(self) -> [u8; 4] {
+        [self.rain_exposure, self.runoff_from_above, self.crevice, self.foot].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+    }
+}
+
+/// The height above its ground, in metres, past which nothing splashes a wall.
+pub const SPLASH_REACH: f32 = 3.0;
 
 /// The sizes the ageing is measured at, in the mesh's units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +52,8 @@ impl Default for PlacementScale {
     /// A building in metres.
     fn default() -> Self { Self { ledge_depth: 0.25, runoff_length: 1.5, crevice_radius: 0.3 } }
 }
+
+fn vec(v: &[f32; 3]) -> Vec3d { dvec3(v[0] as f64, v[1] as f64, v[2] as f64) }
 
 const UP: Vec3d = Vec3d { x: 0.0, y: 1.0, z: 0.0 };
 /// Steps outward a ledge's depth is measured in.
@@ -73,33 +89,41 @@ fn crevice_directions() -> Vec<Vec3d> {
 /// usable normal has none.
 pub fn placement_ageing(positions: &[[f32; 3]], normals: &[[f32; 3]], indices: &[u32], scale: &PlacementScale, run: &Run) -> Result<Vec<PlacementAgeing>, String> {
     if normals.len() != positions.len() { return Err(format!("placement ageing: {} normals for {} positions", normals.len(), positions.len())); }
-    if indices.len() % 3 != 0 { return Err(format!("placement ageing: {} indices are not whole triangles", indices.len())); }
-    if let Some(i) = indices.iter().find(|&&i| i as usize >= positions.len()) { return Err(format!("placement ageing: index {i} of {} positions", positions.len())); }
-    if positions.iter().flatten().any(|v| !v.is_finite()) { return Err("placement ageing: a position is not finite".into()); }
-    if ![scale.ledge_depth, scale.runoff_length, scale.crevice_radius].iter().all(|v| v.is_finite() && *v > 0.0) { return Err("placement ageing: every scale must be above 0".into()); }
-
-    let vec = |v: &[f32; 3]| dvec3(v[0] as f64, v[1] as f64, v[2] as f64);
-    let mut mesh = TriMesh::new();
-    mesh.vertices = positions.iter().map(vec).collect();
-    mesh.triangles = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
-    let tracer = Tracer { bvh: Bvh::build(&mesh), rain: rain_directions(), near: crevice_directions(), scale, lift: scale.crevice_radius as f64 * 0.01 };
-
+    let placement = Placement::new(positions, indices, *scale)?;
     let mut out = vec![PlacementAgeing::default(); positions.len()];
     let mut bands: Vec<_> = out.chunks_mut(256).enumerate().collect();
     for_each_mut(run, &mut bands, |(band, out)| {
         for (i, out) in out.iter_mut().enumerate() {
             let i = *band * 256 + i;
-            let n = vec(&normals[i]);
-            let len = n.length_sq().sqrt();
-            if len.is_finite() && len > 1e-6 { *out = tracer.vertex(vec(&positions[i]), n * (1.0 / len)); }
+            *out = placement.at(positions[i], normals[i]);
         }
     });
     Ok(out)
 }
 
-struct Tracer<'a> { bvh: Bvh, rain: Vec<Vec3d>, near: Vec<Vec3d>, scale: &'a PlacementScale, lift: f64 }
+/// A mesh to measure points of, on it or beside it.
+pub struct Placement { bvh: Bvh, rain: Vec<Vec3d>, near: Vec<Vec3d>, scale: PlacementScale, lift: f64, ground: f64 }
 
-impl Tracer<'_> {
+impl Placement {
+    pub fn new(positions: &[[f32; 3]], indices: &[u32], scale: PlacementScale) -> Result<Self, String> {
+        if indices.len() % 3 != 0 { return Err(format!("placement ageing: {} indices are not whole triangles", indices.len())); }
+        if let Some(i) = indices.iter().find(|&&i| i as usize >= positions.len()) { return Err(format!("placement ageing: index {i} of {} positions", positions.len())); }
+        if positions.iter().flatten().any(|v| !v.is_finite()) { return Err("placement ageing: a position is not finite".into()); }
+        if ![scale.ledge_depth, scale.runoff_length, scale.crevice_radius].iter().all(|v| v.is_finite() && *v > 0.0) { return Err("placement ageing: every scale must be above 0".into()); }
+        let mut mesh = TriMesh::new();
+        mesh.vertices = positions.iter().map(vec).collect();
+        mesh.triangles = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+        let ground = mesh.vertices.iter().fold(f64::INFINITY, |low, p| low.min(p.y));
+        Ok(Self { bvh: Bvh::build(&mesh), rain: rain_directions(), near: crevice_directions(), scale, lift: scale.crevice_radius as f64 * 0.01, ground })
+    }
+
+    /// The ageing of a point facing `normal`; none without a usable normal.
+    pub fn at(&self, point: [f32; 3], normal: [f32; 3]) -> PlacementAgeing {
+        let n = vec(&normal);
+        let len = n.length_sq().sqrt();
+        if len.is_finite() && len > 1e-6 { self.vertex(vec(&point), n * (1.0 / len)) } else { PlacementAgeing::default() }
+    }
+
     fn open(&self, from: Vec3d, to: Vec3d) -> bool { self.bvh.ray(from, to, f64::INFINITY, None).is_none() }
 
     fn vertex(&self, p: Vec3d, n: Vec3d) -> PlacementAgeing {
@@ -110,7 +134,15 @@ impl Tracer<'_> {
             rain_exposure: (rain / flat).clamp(0.0, 1.0) as f32,
             runoff_from_above: self.runoff(from, n).clamp(0.0, 1.0) as f32,
             crevice: self.crevice(from, n).clamp(0.0, 1.0) as f32,
+            foot: self.foot(from, n).clamp(0.0, 1.0) as f32,
         }
+    }
+
+    fn foot(&self, from: Vec3d, n: Vec3d) -> f64 {
+        if n.y.abs() > 0.8 { return 0.0; }
+        let reach = SPLASH_REACH as f64;
+        let height = self.bvh.ray(from, UP * -1.0, reach, None).map_or(from.y - self.ground, |(hit, _)| hit);
+        1.0 - height / reach
     }
 
     /// A ledge above is found by looking up beside the surface, and its depth
@@ -202,6 +234,10 @@ mod tests {
         assert!(below.rain_exposure < beside.rain_exposure * 0.7, "the ledge shelters the wall: {below:?} {beside:?}");
         assert!(below.crevice > beside.crevice + 0.05, "the corner is enclosed: {below:?} {beside:?}");
         assert_eq!(beside.crevice, 0.0, "an open face is not");
+        let foot = |y| m.at(&ages, [1.75, y, 0.0]).foot;
+        assert!((foot(0.0) - 1.0).abs() < 0.01 && (foot(1.5) - 0.5).abs() < 0.01 && foot(3.5) == 0.0, "splash-back stands on the ground");
+        assert!(m.at(&ages, [0.0, 3.125, 0.0]).foot > 0.95, "and on a ledge");
+        assert_eq!(PlacementAgeing { rain_exposure: 1.0, runoff_from_above: 0.5, crevice: 0.0, foot: 2.0 }.to_bytes(), [255, 128, 0, 255]);
     }
 
     #[test]

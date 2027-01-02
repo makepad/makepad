@@ -39,7 +39,7 @@ fn every_generator_and_operator_has_bounded_useful_output() {
 
 fn program(node: Node) -> Program {
     Program { size: 64, seed: 7, nodes: vec![node, Node::Colorize { a: 0, ramp: vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])] }],
-        outputs: Some(Outputs { base_color: 1, height: 0, roughness: 0, alpha: None, normal_strength: 1.0 }) }
+        outputs: Some(Outputs { base_color: 1, height: 0, roughness: 0, alpha: None, normal_strength: 1.0 }), ageing: [0.0; 4] }
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn shared_cell_channels_and_row_noise_match_the_serial_evaluator() {
         let mut p = Program { size: 16, seed: 31, nodes: vec![
             cells(Channel::Height), cells(Channel::Id), cells(Channel::Edge),
             Node::Colorize { a: 1, ramp: vec![(0.0, [0.1, 0.2, 0.3]), (1.0, [0.8, 0.7, 0.6])] },
-        ], outputs: Some(Outputs { base_color: 3, height: 0, roughness: 2, alpha: None, normal_strength: 1.0 }) };
+        ], outputs: Some(Outputs { base_color: 3, height: 0, roughness: 2, alpha: None, normal_strength: 1.0 }), ageing: [0.0; 4] };
         // Every output live, then id only (no Voronoi border needed), then
         // height/edge sharing. A dead dependency chain must also be skipped.
         p.nodes.push(Node::Noise { kind: Noise::Fbm, scale: 5, octaves: 3, seed: 17 });

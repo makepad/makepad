@@ -52,6 +52,8 @@ pub mod pty;
 #[cfg(unix)]
 pub mod remote_proxy;
 #[cfg(unix)]
+pub mod release;
+#[cfg(unix)]
 pub mod surface;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sys;
@@ -63,7 +65,7 @@ mod tests;
 pub use transport::GuestTransport;
 
 use makepad_agent_vm_proto::io::read_frame;
-use makepad_agent_vm_proto::{FrameDecoder, Message, BUILD_ENV, BUILD_MOUNTS, STREAM_CONTROL};
+use makepad_agent_vm_proto::{FrameDecoder, Message, BUILD_ENV, BUILD_MOUNTS, BUILD_TMP, BUILD_TMP_VARS, STREAM_CONTROL};
 use mux::{FrameSink, ProxyEvent, StreamTable};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -76,6 +78,9 @@ pub const PROXY_PORT: u16 = 8080;
 /// Why the init refuses agents and mounts before the resume handshake.
 pub const NOT_RESUMED: &str = "session not resumed";
 const NOT_MOUNTED: &str = "build mounts not ready";
+const RELEASED: &str = "the target disk was given back";
+/// Where the build guest's private disk is mounted.
+const BUILD_TARGET: &str = "/target";
 
 /// The guest-kernel operations behind the resume handshake and the mount
 /// gate. PID 1 in a Linux VM uses the real ones; an init on the host owns no
@@ -93,6 +98,8 @@ pub struct GuestSystem {
     pub probe_pci_gpu: fn(u16, u16) -> io::Result<()>,
     /// Mounts the build guest's private writable target disk.
     pub mount_target: fn() -> io::Result<()>,
+    /// Ends every process outside the init and leaves that disk's file system whole and read-only.
+    pub release_target: fn() -> io::Result<()>,
     /// Presents the read-only workspace with a guest-private writable upper.
     pub mount_build_root: fn() -> io::Result<()>,
     /// Mounts the virtio-fs `tag` at `target`, read-only when asked.
@@ -108,6 +115,7 @@ impl GuestSystem {
             probe_gpu: || Err(io::Error::new(io::ErrorKind::Unsupported, "no GPU probe outside the VM")),
             probe_pci_gpu: |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no GPU probe outside the VM")),
             mount_target: || Err(io::Error::new(io::ErrorKind::Unsupported, "no target disk outside the VM")),
+            release_target: || Err(io::Error::new(io::ErrorKind::Unsupported, "no target disk outside the VM")),
             mount_build_root: || Err(io::Error::new(io::ErrorKind::Unsupported, "no build overlay outside the VM")),
             mount_workspace: |_, _, _| {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "no mounts outside the VM"))
@@ -124,6 +132,7 @@ impl GuestSystem {
             probe_gpu: boot::probe_gpu,
             probe_pci_gpu: boot::probe_pci_gpu,
             mount_target: boot::mount_target,
+            release_target: release::request,
             mount_build_root: boot::mount_build_root,
             mount_workspace: boot::mount_workspace,
         }
@@ -218,8 +227,10 @@ impl GuestConfig {
             accel_socket: None,
             ..Self::pid1()
         };
-        config.base_env.retain(|(k, _)| !BUILD_ENV.iter().any(|(name, _)| k == name));
-        config.base_env.extend(BUILD_ENV.iter().map(|&(k, v)| (k.into(), v.into())));
+        // No command runs before `boot::mount_target` has made `BUILD_TMP`.
+        let env = || BUILD_ENV.iter().copied().chain(BUILD_TMP_VARS.map(|name| (name, BUILD_TMP)));
+        config.base_env.retain(|(k, _)| !env().any(|(name, _)| k == name));
+        config.base_env.extend(env().map(|(k, v)| (k.into(), v.into())));
         config
     }
 
@@ -517,6 +528,8 @@ fn serve_frames(
     let mut resumed = !config.needs_seed();
     let mut gpu_ready = None;
     let mut pending = if config.devhub { BUILD_MOUNTS } else { &[] };
+    // The host asked for the target disk back: this guest starts nothing any more.
+    let mut released = false;
     loop {
         let frame = match read_frame(reader, decoder) {
             Ok(Some(frame)) => frame,
@@ -524,8 +537,8 @@ fn serve_frames(
             Err(err) => return Err(err),
         };
         let stream_id = frame.stream_id;
-        let ready = resumed && pending.is_empty();
-        let blocked = if resumed { NOT_MOUNTED } else { NOT_RESUMED };
+        let ready = resumed && pending.is_empty() && !released;
+        let blocked = if !resumed { NOT_RESUMED } else if released { RELEASED } else { NOT_MOUNTED };
         match frame.message {
             Message::ControlPing { seq } => {
                 let uptime_ms = started.elapsed().as_millis() as u64;
@@ -576,6 +589,11 @@ fn serve_frames(
                     (config.system.mount_workspace)(&tag, &target, read_only)
                 } else if gpu_ready == Some(false) {
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "GPU probe failed"))
+                } else if stream_id == STREAM_CONTROL && pending.is_empty()
+                    && (tag.as_str(), target.as_str(), read_only) == ("target", BUILD_TARGET, true)
+                {
+                    released = true;
+                    (config.system.release_target)()
                 } else if stream_id != STREAM_CONTROL || pending.first() != Some(&(tag.as_str(), target.as_str(), read_only)) {
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "unexpected build mount or mount order"))
                 } else {

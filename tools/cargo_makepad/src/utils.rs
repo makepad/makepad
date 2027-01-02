@@ -299,21 +299,51 @@ pub fn get_crate_dir(build_crate: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// What `command` printed on stdout; an error with both its outputs when it fails.
+pub fn run_command(command: &mut Command) -> Result<String, String> {
+    let output = command.output()
+        .map_err(|e| format!("Cannot run {}: {e}", command.get_program().to_string_lossy()))?;
+    if !output.status.success() {
+        return Err(format!("{} failed ({}): {}{}",
+            command.get_program().to_string_lossy(), output.status,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("Tool output is not UTF-8: {e}"))
+}
+
+/// The feature choices among a build's cargo arguments, for a question about the same graph.
+fn feature_args(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut words = args.iter().map(String::as_str).take_while(|w| *w != "--");
+    while let Some(word) = words.next() {
+        match word {
+            "--features" | "-F" => {
+                out.push(word);
+                out.extend(words.next());
+            }
+            "--no-default-features" | "--all-features" => out.push(word),
+            w if w.starts_with("--features=") || w.starts_with("-F") => out.push(w),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where the crates that a build of `build_crate` with cargo's `args` links live on disk: no
+/// dev or build dependency, and no optional one its features leave out.
 pub fn get_crate_dep_dirs(
     build_crate: &str,
     build_dir: &Path,
     target: &str,
+    args: &[String],
 ) -> HashMap<String, PathBuf> {
     let mut dependencies = HashMap::new();
     let cwd = std::env::current_dir().unwrap();
     let metadata_dirs = crate_dirs_from_metadata(&cwd);
     let target = format!("--target={target}");
-    if let Ok(cargo_tree_output) = shell_env_cap(
-        &[],
-        &cwd,
-        "cargo",
-        &["tree", "--color", "never", "-p", build_crate, &target],
-    ) {
+    let mut tree = vec!["tree", "--color", "never", "--edges", "normal", "-p", build_crate, &target];
+    tree.extend(feature_args(args));
+    if let Ok(cargo_tree_output) = shell_env_cap(&[], &cwd, "cargo", &tree) {
         for line in cargo_tree_output.lines().skip(1) {
             if let Some((name, path)) = extract_dependency_paths(line) {
                 if let Some(path) = path {
@@ -551,20 +581,11 @@ fn resolve_wasm_binary_name_from_metadata(
 pub fn get_wasm_binary_name(build_crate: &str, args: &[String]) -> Result<String, String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("Unable to determine current directory: {err}"))?;
-    let output = Command::new("cargo")
+    let metadata_json = run_command(Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("Unable to run cargo metadata: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let metadata_json = std::str::from_utf8(&output.stdout)
-        .map_err(|err| format!("cargo metadata returned invalid UTF-8: {err}"))?;
-    resolve_wasm_binary_name_from_metadata(metadata_json, build_crate, args)
+        .current_dir(cwd))
+        .map_err(|err| format!("Cannot read cargo metadata: {err}"))?;
+    resolve_wasm_binary_name_from_metadata(&metadata_json, build_crate, args)
 }
 
 #[cfg(test)]
@@ -619,6 +640,12 @@ mod crate_dir_tests {
             Some(Path::new("/work/robrix/target")),
             "cargo's own target directory, wherever it put it"
         );
+    }
+
+    #[test]
+    fn dependency_question_keeps_the_builds_features() {
+        let args = ["-p", "app", "--release", "--no-default-features", "--features", "a,b", "-F", "c", "--features=d", "--", "-Fx"].map(String::from);
+        assert_eq!(feature_args(&args), ["--no-default-features", "--features", "a,b", "-F", "c", "--features=d"]);
     }
 
     #[test]
@@ -866,4 +893,49 @@ pub fn resolve_app_icon_env(build_crate: &str) -> Result<Option<AppIconEnv>, Str
         icon_1024.to_string_lossy().to_string(),
         required_paths[3].to_string_lossy().to_string(),
     ]))
+}
+
+/// Runs the objcopy that comes with the Rust toolchain, so a cross build needs no tool of the
+/// target's. False when the toolchain has none.
+fn rust_objcopy(args: &[&str]) -> Result<bool, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let sysroot = shell_env_cap(&[], &cwd, "rustc", &["--print", "sysroot"])?;
+    let version = shell_env_cap(&[], &cwd, "rustc", &["-vV"])?;
+    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc -vV names no host")?;
+    let objcopy = Path::new(sysroot.trim()).join("lib/rustlib").join(host)
+        .join(format!("bin/rust-objcopy{}", std::env::consts::EXE_SUFFIX));
+    if !objcopy.is_file() {
+        return Ok(false);
+    }
+    // Its libLLVM is the toolchain's, where a rustup proxy would have pointed the loader.
+    let lib = Path::new(sysroot.trim()).join("lib");
+    let loader_path = if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    shell_env_cap(&[(loader_path, &lib.to_string_lossy())], &cwd, &objcopy.to_string_lossy(), args)?;
+    Ok(true)
+}
+
+/// Writes `built` without its debug info to `symbols`: the code and the symbol table that names it.
+/// False when the toolchain has no objcopy.
+pub fn copy_symbols(built: &Path, symbols: &Path) -> Result<bool, String> {
+    rust_objcopy(&["--strip-debug", &built.to_string_lossy(), &symbols.to_string_lossy()])
+}
+
+/// Takes the symbol table out of `shipped`, the packaged copy of the linked binary `built`, which
+/// keeps it to name the frames of a crash report (`atos -o <built>`, `addr2line -e <built>`).
+/// What the dynamic linker reads stays. Sign after this: a signature covers the bytes that ship.
+pub fn strip_shipped(shipped: &Path, built: &Path, shared_library: bool) -> Result<(), String> {
+    // A Windows executable's symbols are in its .pdb already.
+    if shipped.extension().is_some_and(|e| e == "exe") {
+        return Ok(());
+    }
+    let size = || std::fs::metadata(shipped).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+    let before = size();
+    // The flags rustc's own `strip = true` passes.
+    let what = if shared_library { "--discard-all" } else { "--strip-all" };
+    if !rust_objcopy(&[what, &shipped.to_string_lossy()])? {
+        eprintln!("warning: this toolchain has no rust-objcopy: {} keeps its symbols", shipped.display());
+        return Ok(());
+    }
+    println!("[cargo-makepad] stripped {before:.1} -> {:.1} MB (symbols stay in {})", size(), built.display());
+    Ok(())
 }

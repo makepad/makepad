@@ -1,20 +1,31 @@
 //! A value one thread replaces while another uses it in place, neither blocked by a lock.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// A value one thread (the owner: a UI or command thread) replaces and another (the user: a
 /// realtime thread) uses in place. The user never waits: a use that finds a replace under way,
 /// or no value, is skipped. A replace waits only for the one use already admitted, then hands
 /// the old value back, so it is dropped on the replacing thread and is never used again once
-/// `replace` has returned.
+/// `replace` has returned. An owner that must not wait where it is begins the replace there and
+/// finishes it elsewhere ([`Slot::begin_replace`]).
 pub struct Slot<T> {
     busy: AtomicBool,
-    changing: AtomicBool,
-    value: UnsafeCell<Option<T>>,
+    /// the replaces begun and not finished: no use starts while there is one
+    changing: AtomicUsize,
+    /// the replaces begun so far
+    turns: AtomicU64,
+    held: UnsafeCell<Held<T>>,
 }
 
-// SAFETY: the value is reached only by the one thread holding `busy`.
+struct Held<T> {
+    value: Option<T>,
+    /// the turn of the replace that set it
+    turn: u64,
+}
+
+// SAFETY: `held` is reached only by the one thread holding `busy`.
 unsafe impl<T: Send> Send for Slot<T> {}
 unsafe impl<T: Send> Sync for Slot<T> {}
 
@@ -26,26 +37,63 @@ impl<T> Default for Slot<T> {
 
 impl<T> Slot<T> {
     pub const fn new(value: Option<T>) -> Slot<T> {
-        Slot { busy: AtomicBool::new(false), changing: AtomicBool::new(false), value: UnsafeCell::new(value) }
+        Slot {
+            busy: AtomicBool::new(false),
+            changing: AtomicUsize::new(0),
+            turns: AtomicU64::new(0),
+            held: UnsafeCell::new(Held { value, turn: 0 }),
+        }
     }
 
-    /// Set (or clear) the value and get the old one back. One replacing thread at a time.
-    pub fn replace(&self, value: Option<T>) -> Option<T> {
-        self.changing.store(true, Ordering::SeqCst);
-        while self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            std::hint::spin_loop();
+    /// Set (or clear) the value and get the old one back, once its last use is over.
+    pub fn replace(&self, mut value: Option<T>) -> Option<T> {
+        let turn = self.begin();
+        self.end(turn, &mut value);
+        value
+    }
+
+    /// Begins a [`Slot::replace`] and never waits: no use starts from here on, and the one that
+    /// runs may still run until the replace is finished. Of several begun, the last one's value
+    /// stays, whatever order they finish in.
+    pub fn begin_replace(self: &Arc<Self>, value: Option<T>) -> Replacing<T> {
+        Replacing { turn: self.begin(), slot: self.clone(), value, finished: false }
+    }
+
+    fn begin(&self) -> u64 {
+        self.changing.fetch_add(1, Ordering::SeqCst);
+        self.turns.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Swaps `value` in unless a use runs (false). A later replace that finished first keeps its
+    /// own: the value of this one is then left with the caller.
+    fn try_end(&self, turn: u64, value: &mut Option<T>) -> bool {
+        if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return false;
         }
         // SAFETY: `busy` is ours, so no use is reading the value
-        let old = std::mem::replace(unsafe { &mut *self.value.get() }, value);
+        let held = unsafe { &mut *self.held.get() };
+        if turn > held.turn {
+            held.turn = turn;
+            std::mem::swap(&mut held.value, value);
+        }
         self.busy.store(false, Ordering::SeqCst);
-        self.changing.store(false, Ordering::SeqCst);
-        old
+        self.changing.fetch_sub(1, Ordering::SeqCst);
+        true
+    }
+
+    fn end(&self, turn: u64, value: &mut Option<T>) {
+        let mut spins = 0u32;
+        while !self.try_end(turn, value) {
+            spins += 1;
+            // (the use may need this core to end)
+            if spins % 64 == 0 { std::thread::yield_now() } else { std::hint::spin_loop() }
+        }
     }
 
     /// Use the value unless there is none or a replace is under way (`None` then). Never waits.
     #[inline]
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        if self.changing.load(Ordering::SeqCst)
+        if self.changing.load(Ordering::SeqCst) != 0
             || self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err()
         {
             return None;
@@ -58,15 +106,51 @@ impl<T> Slot<T> {
         }
         let _leave = Leave(&self.busy);
         // SAFETY: `busy` is ours until `_leave` drops, so no replace writes the value
-        unsafe { &mut *self.value.get() }.as_mut().map(f)
+        unsafe { &mut *self.held.get() }.value.as_mut().map(f)
+    }
+}
+
+/// A replace begun ([`Slot::begin_replace`]): the old value may be in use until it is finished.
+/// Dropped unfinished, it finishes there, waiting for that use.
+#[must_use = "the old value may be in use until the replace is finished"]
+pub struct Replacing<T> {
+    slot: Arc<Slot<T>>,
+    turn: u64,
+    /// the new value, then the old one
+    value: Option<T>,
+    finished: bool,
+}
+
+impl<T> Replacing<T> {
+    /// Finishes unless the old value is in use; whether it is finished. Never waits.
+    pub fn try_finish(&mut self) -> bool {
+        self.finished = self.finished || self.slot.try_end(self.turn, &mut self.value);
+        self.finished
+    }
+
+    /// Waits for the old value's last use and gets it back.
+    pub fn finish(mut self) -> Option<T> {
+        self.wait();
+        self.value.take()
+    }
+
+    fn wait(&mut self) {
+        if !self.finished {
+            self.slot.end(self.turn, &mut self.value);
+            self.finished = true;
+        }
+    }
+}
+
+impl<T> Drop for Replacing<T> {
+    fn drop(&mut self) {
+        self.wait();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::Arc;
 
     /// A user thread uses the slot as fast as it can while the value is replaced under it:
     /// once a replace returns the old value is never used again and comes back to the replacing
@@ -108,5 +192,28 @@ mod tests {
         assert_eq!([counters[0].load(Ordering::SeqCst), counters[1].load(Ordering::SeqCst)], frozen);
         // Only the test holds the counters now: nothing kept a copy.
         assert_eq!(Arc::strong_count(&counters[0]) + Arc::strong_count(&counters[1]), 2);
+    }
+
+    /// A replace begun while the value is in use keeps new uses out and does not wait; the value
+    /// begun last stays, though an earlier replace finishes after it.
+    #[test]
+    fn a_begun_replace_never_waits_and_the_last_one_stays() {
+        let slot = Arc::new(Slot::new(Some(1)));
+        let (first, last) = slot
+            .with(|value| {
+                let mut first = slot.begin_replace(Some(2));
+                let last = slot.begin_replace(Some(3));
+                assert!(!first.try_finish(), "finished under the old value's use");
+                assert_eq!(*value, 1);
+                (first, last)
+            })
+            .unwrap();
+        assert_eq!(slot.with(|_| ()), None, "a use started under a begun replace");
+        assert_eq!(last.finish(), Some(1));
+        assert_eq!(slot.with(|_| ()), None);
+        assert_eq!(first.finish(), Some(2), "the value that never was in comes back");
+        assert_eq!(slot.with(|value| *value), Some(3));
+        drop(slot.begin_replace(None));
+        assert_eq!(slot.with(|value| *value), None);
     }
 }

@@ -17,7 +17,7 @@ mod maps;
 mod shaders;
 
 pub use baker::{BakeId, BakePlan, Baker, Encoding};
-pub use maps::{texture_array, BakedMap, BakedSet, MapFormat};
+pub use maps::{texture_2d, texture_array, BakedMap, BakedSet, MapFormat};
 pub use shaders::script_mod;
 
 #[cfg(test)]

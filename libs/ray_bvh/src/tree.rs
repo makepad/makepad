@@ -108,6 +108,30 @@ pub fn node_texels(nodes: &[FlatNode]) -> Vec<f32> {
     out
 }
 
+/// The same tree with the children of every node in the order a ray whose direction has the
+/// signs `sx` and `sz` meets them, so that a near hit shortens it early. The leaves index the
+/// same primitives.
+pub fn nodes_facing(nodes: &[FlatNode], sx: f32, sz: f32) -> Vec<FlatNode> {
+    let end = |i: usize| if nodes[i].code < 0.0 { i + 1 } else { nodes[i].skip as usize };
+    let ahead = |i: usize| (nodes[i].min[0] + nodes[i].max[0]) * sx + (nodes[i].min[2] + nodes[i].max[2]) * sz;
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut open = Vec::new();
+    if !nodes.is_empty() { open.push(0); }
+    while let Some(i) = open.pop() {
+        let mut node = nodes[i];
+        if node.code >= 0.0 {
+            // A subtree is as long in any order.
+            node.skip = (out.len() + end(i) - i) as f32;
+            let (left, right) = (i + 1, end(i + 1));
+            let (near, far) = if ahead(right) < ahead(left) { (right, left) } else { (left, right) };
+            open.push(far);
+            open.push(near);
+        }
+        out.push(node);
+    }
+    out
+}
+
 /// Emit `n2`'s subtree in DFS order; a node's `skip` is wherever the DFS
 /// lands after the whole subtree.
 fn flatten(nodes2: &[Node2], n2: u32, out: &mut Vec<FlatNode>) {

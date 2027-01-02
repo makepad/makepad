@@ -18,6 +18,7 @@
 //! });
 //! ```
 
+#![cfg_attr(relax, relax(hot))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #[cfg(not(feature = "std"))]
 #[macro_use]

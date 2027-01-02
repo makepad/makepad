@@ -348,7 +348,7 @@ impl Program {
 
     fn evaluate_by(&self, run: Option<&Run>, finished: &mut dyn FnMut(Stage)) -> Result<TextureSet, String> {
         let outputs = self.validate()?;
-        if !(2..=2048).contains(&self.size) { return Err("build: size: expected 2..2048 pixels".into()); }
+        if !(2..=MAX_SIZE).contains(&self.size) { return Err("build: size: expected 2..2048 pixels".into()); }
         let size = self.size as usize;
         // A closed unit tile includes both endpoints; retain the original
         // period and packing, including the builder's f64 normal scaling.

@@ -85,8 +85,12 @@ public class MakepadSpeech {
                     }
                     Locale locale = voice.getLocale();
                     String tag = locale == null ? "" : locale.toLanguageTag();
+                    // Until its data is there, the engine may use any other voice in its place.
+                    Set<String> features = voice.getFeatures();
+                    boolean missing = features != null
+                        && features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
                     out.add(voice.getName() + "\t" + tag + "\t" + voice.getQuality()
-                        + "\t" + voice.isNetworkConnectionRequired());
+                        + "\t" + (voice.isNetworkConnectionRequired() || missing));
                 }
             }
         }
@@ -114,14 +118,21 @@ public class MakepadSpeech {
                     }
                 }
                 if (voiceName != null && !voiceName.isEmpty()) {
+                    // Fatal: the language's own voice could be one that sends the
+                    // text over the network, which the caller may have ruled out.
+                    boolean set = false;
                     Set<Voice> voices = tts.getVoices();
                     if (voices != null) {
                         for (Voice voice : voices) {
                             if (voice != null && voiceName.equals(voice.getName())) {
-                                tts.setVoice(voice);
+                                set = tts.setVoice(voice) == TextToSpeech.SUCCESS;
                                 break;
                             }
                         }
+                    }
+                    if (!set) {
+                        mTtsLastError = "voice " + voiceName + " unavailable";
+                        return null;
                     }
                 }
                 tts.setSpeechRate(rate);

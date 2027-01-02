@@ -6,7 +6,7 @@ use makepad_texture_recipe::Program;
 use std::collections::VecDeque;
 
 /// How a set's maps are stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Encoding {
     Rgba8,
     /// BC7 colour and occlusion maps, BC5 normals.
@@ -15,11 +15,12 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    fn formats(self) -> [MapFormat; 3] {
+    fn format(self, map: Map) -> MapFormat {
         match self {
-            Self::Rgba8 => [MapFormat::Rgba8; 3],
-            Self::Bc => [MapFormat::Bc7, MapFormat::Bc5, MapFormat::Bc7],
-            Self::Astc4x4 => [MapFormat::Astc4x4; 3],
+            Self::Rgba8 => MapFormat::Rgba8,
+            Self::Bc if map == Map::Normal => MapFormat::Bc5,
+            Self::Bc => MapFormat::Bc7,
+            Self::Astc4x4 => MapFormat::Astc4x4,
         }
     }
 }
@@ -27,9 +28,12 @@ impl Encoding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BakeId(u64);
 
-/// The maps of a set, in the order they are encoded.
+/// The maps of a set, as the shaders number them. A layer's normals carry its
+/// roughness beside them.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Map { Base, Normal, Orm }
+enum Map { Base, Normal, Orm, LayerNormal }
+const MODEL_MAPS: &[Map] = &[Map::Base, Map::Normal, Map::Orm];
+const LAYER_MAPS: &[Map] = &[Map::Base, Map::LayerNormal];
 
 /// A map before encoding: its full level, then levels up to 2, 6 and the last.
 /// Each group averages the last level of the one before it, so no texel takes
@@ -40,7 +44,7 @@ const GROUP_ENDS: [usize; 3] = [2, 6, usize::MAX];
 #[derive(Debug)]
 enum Work {
     Recipe(Step),
-    Surface { fields: usize, to: usize, normals: bool },
+    Surface { fields: usize, to: usize, map: Map },
     Mips { from: usize, to: usize, texel: [f32; 2], row: usize, side: usize, levels: usize, weighted: bool },
     /// The best line through every block; from `lines`, two where one is far
     /// off, sharing their bits in one of three ways.
@@ -86,6 +90,7 @@ pub struct BakePlan {
     size: usize,
     metallic: f32,
     encoding: Encoding,
+    maps: &'static [Map],
     /// The relief's depth in tiles.
     depth: f32,
     data: Vec<f32>,
@@ -97,25 +102,41 @@ pub struct BakePlan {
 }
 
 impl BakePlan {
-    /// `size` is the baked side, a power of two from 4; the program's own size
-    /// is the CPU evaluator's.
+    /// A model material's maps: colour and coverage, normals, and occlusion,
+    /// roughness and metalness. `size` is the baked side, a power of two from
+    /// 4; the program's own size is the CPU evaluator's.
     pub fn new(program: &Program, size: usize, metallic: f32, encoding: Encoding) -> Result<Self, String> {
-        let Plan { steps, tiles, data, fields, base, normal_strength, opaque } = lower(program, size)?;
+        let coverage = program.validate()?.alpha;
+        Self::of(program, size, metallic, encoding, MODEL_MAPS, coverage)
+    }
+
+    /// The two maps of a layer of a painted surface: colour with the height in
+    /// alpha, and normals with the roughness in alpha.
+    pub fn layer(program: &Program, size: usize, encoding: Encoding) -> Result<Self, String> {
+        let height = program.validate()?.height;
+        Self::of(program, size, 0.0, encoding, LAYER_MAPS, Some(height))
+    }
+
+    fn of(program: &Program, size: usize, metallic: f32, encoding: Encoding, maps: &'static [Map], alpha: Option<usize>) -> Result<Self, String> {
+        let Plan { steps, tiles, data, fields, base, normal_strength } = lower(program, size, alpha)?;
         let tile = Shape { width: size, height: size, bytes: false };
         let mut plan = Self {
-            size, metallic, encoding, depth: 0.01 * normal_strength, data_height: data.len() / (DATA_WIDTH * 4), data,
+            size, metallic, encoding, maps, depth: 0.01 * normal_strength, data_height: data.len() / (DATA_WIDTH * 4), data,
             shapes: vec![tile; tiles], works: steps.into_iter().map(Work::Recipe).collect(), last_read: Vec::new(),
         };
-        let base = plan.chain(base.0, true);
-        plan.encode(Map::Base, base, base, opaque);
-        let to = plan.target(tile);
-        plan.works.push(Work::Surface { fields: fields.0, to, normals: true });
-        let normal = plan.chain(to, false);
-        plan.encode(Map::Normal, normal, normal, true);
-        let to = plan.target(tile);
-        plan.works.push(Work::Surface { fields: fields.0, to, normals: false });
-        let orm = plan.chain(to, false);
-        plan.encode(Map::Orm, orm, normal, true);
+        let mut normals = None;
+        for &map in maps {
+            if map == Map::Base {
+                // Coverage weighs colour in the smaller levels; height does not.
+                let chain = plan.chain(base.0, maps == MODEL_MAPS);
+                plan.encode(map, chain, chain, alpha.is_none());
+                continue;
+            }
+            let to = plan.target(tile);
+            plan.works.push(Work::Surface { fields: fields.0, to, map });
+            let chain = plan.chain(to, false);
+            plan.encode(map, chain, *normals.get_or_insert(chain), map != Map::LayerNormal);
+        }
         plan.last_read = vec![0; plan.shapes.len()];
         for (i, work) in plan.works.iter().enumerate() { for read in work.reads() { plan.last_read[read] = i; } }
         Ok(plan)
@@ -143,7 +164,7 @@ impl BakePlan {
     }
 
     fn encode(&mut self, map: Map, of: Chain, folds: Chain, opaque: bool) {
-        let format = self.encoding.formats()[map as usize];
+        let format = self.encoding.format(map);
         let fits = match format { MapFormat::Rgba8 | MapFormat::Bc5 => 0, MapFormat::Astc4x4 => 1, MapFormat::Bc7 if opaque => 2, MapFormat::Bc7 => 4 };
         let mut lines = None;
         for fit in 0..fits {
@@ -199,7 +220,7 @@ struct Active {
 struct Reading {
     id: BakeId,
     size: usize,
-    formats: [MapFormat; 3],
+    formats: Vec<MapFormat>,
     maps: Vec<(Pass, Texture, Option<ReadbackTicket>, Option<Result<Vec<u8>, String>>)>,
 }
 
@@ -293,14 +314,14 @@ impl Baker {
             if reading.maps.len() < reading.formats.len() || reading.maps.iter().any(|(_, _, _, result)| result.is_none()) { waiting.push(reading); continue; }
             let size = reading.size;
             let mut maps = Vec::new();
-            for ((pass, texture, _, result), format) in reading.maps.drain(..).zip(reading.formats) {
+            for ((pass, texture, _, result), format) in reading.maps.drain(..).zip(std::mem::take(&mut reading.formats)) {
                 pass.withdraw(cx);
                 self.free.push((encoded(format, size), texture));
                 maps.push(result.expect("read").map(|data| BakedMap { format, size, data }));
             }
             let set = maps.into_iter().collect::<Result<Vec<_>, _>>().map(|maps| {
-                let [base_color, normal, orm] = <[BakedMap; 3]>::try_from(maps).expect("three maps");
-                BakedSet { base_color, normal, orm }
+                let mut maps = maps.into_iter();
+                BakedSet { base_color: maps.next().expect("colour"), normal: maps.next().expect("normals"), orm: maps.next() }
             });
             done.push((reading.id, set));
         }
@@ -346,7 +367,7 @@ impl Baker {
         if !maps.is_empty() {
             match self.reading.iter_mut().find(|r| r.id == active.id) {
                 Some(reading) => reading.maps.extend(maps),
-                None => self.reading.push(Reading { id: active.id, size: active.plan.size, formats: active.plan.encoding.formats(), maps }),
+                None => self.reading.push(Reading { id: active.id, size: active.plan.size, formats: active.plan.maps.iter().map(|m| active.plan.encoding.format(*m)).collect(), maps }),
             }
         }
         for (i, slot) in active.targets.iter_mut().enumerate() {
@@ -384,7 +405,7 @@ impl Baker {
             let work = &active.plan.works[*work];
             let draw = shaders.set(cx.cx, &active.plan, &active.targets, &active.data, work);
             let shape = active.plan.shapes[work.to()];
-            draw.draw_vars.set_uniform(cx.cx, live_id!(target), &[shape.width as f32, shape.height as f32]);
+            draw.draw_vars.set_uniform(cx.cx, id!(target), &[shape.width as f32, shape.height as f32]);
             let size = dvec2(shape.width as f64, shape.height as f64);
             let mut cx = Cx2d::new(cx);
             p.pass.set_size(cx.cx, size);
@@ -418,34 +439,34 @@ impl Shaders {
                 let draw = &mut self.run.draw_super;
                 draw.draw_vars.set_texture(0, data);
                 for slot in 0..crate::lower::SOURCES { draw.draw_vars.set_texture(slot + 1, sources.get(slot).map_or(data, |t| at(t.0))); }
-                draw.draw_vars.set_uniform(cx, live_id!(data_inv), &[1.0 / DATA_WIDTH as f32, 1.0 / plan.data_height as f32]);
-                draw.draw_vars.set_uniform(cx, live_id!(code), &[*first as f32, *count as f32]);
+                draw.draw_vars.set_uniform(cx, id!(data_inv), &[1.0 / DATA_WIDTH as f32, 1.0 / plan.data_height as f32]);
+                draw.draw_vars.set_uniform(cx, id!(code), &[*first as f32, *count as f32]);
                 draw
             }
             Work::Recipe(Step::Blur { from, vertical, digit, .. }) => {
                 let draw = &mut self.blur.draw_super;
                 draw.draw_vars.set_texture(0, at(from.0));
-                draw.draw_vars.set_uniform(cx, live_id!(along), if *vertical { &[0.0, 1.0] } else { &[1.0, 0.0] });
-                draw.draw_vars.set_uniform(cx, live_id!(digit), &[digit.stride, digit.digit, digit.covered, f32::from(digit.first)]);
+                draw.draw_vars.set_uniform(cx, id!(along), if *vertical { &[0.0, 1.0] } else { &[1.0, 0.0] });
+                draw.draw_vars.set_uniform(cx, id!(digit), &[digit.stride, digit.digit, digit.covered, f32::from(digit.first)]);
                 let (back, scale) = digit.finish.unwrap_or((0.0, 1.0));
-                draw.draw_vars.set_uniform(cx, live_id!(finish), &[back, scale, f32::from(digit.finish.is_some()), 0.0]);
+                draw.draw_vars.set_uniform(cx, id!(finish), &[back, scale, f32::from(digit.finish.is_some()), 0.0]);
                 draw
             }
-            Work::Surface { fields, normals, .. } => {
+            Work::Surface { fields, map, .. } => {
                 let draw = &mut self.surface.draw_super;
                 draw.draw_vars.set_texture(0, at(*fields));
-                draw.draw_vars.set_uniform(cx, live_id!(surface), &[f32::from(!normals), plan.depth, 0.0, 0.0]);
+                draw.draw_vars.set_uniform(cx, id!(surface), &[f32::from(*map == Map::Orm), plan.depth, f32::from(*map == Map::LayerNormal), 0.0]);
                 draw
             }
             Work::Mips { from, texel, row, side, levels, weighted, .. } => {
                 let draw = &mut self.mips.draw_super;
                 draw.draw_vars.set_texture(0, at(*from));
-                draw.draw_vars.set_uniform(cx, live_id!(from), &[texel[0], texel[1], *row as f32, *side as f32]);
-                draw.draw_vars.set_uniform(cx, live_id!(make), &[*levels as f32, f32::from(*weighted), 0.0, 0.0]);
+                draw.draw_vars.set_uniform(cx, id!(from), &[texel[0], texel[1], *row as f32, *side as f32]);
+                draw.draw_vars.set_uniform(cx, id!(make), &[*levels as f32, f32::from(*weighted), 0.0, 0.0]);
                 draw
             }
             Work::Fit { map, of, folds, lines, .. } | Work::Encode { map, of, folds, lines, .. } => {
-                let format = plan.encoding.formats()[*map as usize];
+                let format = plan.encoding.format(*map);
                 let draw = match (work, format, lines) {
                     (Work::Fit { .. }, MapFormat::Astc4x4, _) => &mut self.line_astc.draw_super,
                     (Work::Fit { .. }, _, None) => &mut self.line.draw_super,
@@ -456,14 +477,14 @@ impl Shaders {
                     (_, MapFormat::Astc4x4, _) => &mut self.astc.draw_super,
                 };
                 for (slot, i) in of.iter().chain(folds).enumerate() { draw.draw_vars.set_texture(slot, at(*i)); }
-                draw.draw_vars.set_uniform(cx, live_id!(map), &[plan.size as f32, *map as usize as f32, plan.metallic, 0.0]);
-                if let Work::Fit { sharing, .. } = work { draw.draw_vars.set_uniform(cx, live_id!(trials), &[4.0, 16.0, *sharing as f32, 0.0]); }
+                draw.draw_vars.set_uniform(cx, id!(map), &[plan.size as f32, *map as usize as f32, plan.metallic, 0.0]);
+                if let Work::Fit { sharing, .. } = work { draw.draw_vars.set_uniform(cx, id!(trials), &[4.0, 16.0, *sharing as f32, 0.0]); }
                 if format != MapFormat::Rgba8 {
                     // A pass without lines to read still binds the slot.
                     let lines = lines.unwrap_or(of[0]);
                     let shape = plan.shapes[lines];
                     draw.draw_vars.set_texture(of.len() + folds.len(), at(lines));
-                    draw.draw_vars.set_uniform(cx, live_id!(lines_at), &[1.0 / shape.width as f32, 1.0 / shape.height as f32, shape.width as f32, 0.0]);
+                    draw.draw_vars.set_uniform(cx, id!(lines_at), &[1.0 / shape.width as f32, 1.0 / shape.height as f32, shape.width as f32, 0.0]);
                 }
                 draw
             }

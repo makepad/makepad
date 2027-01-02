@@ -32,6 +32,8 @@ workspace.members = [
     "libs/relax_api/macro_impl",
     "libs/relax_api/phase",
     "libs/thread_local",
+    "libs/bigint",
+    "libs/maths",
     "libs/civil_time",
     "libs/loader_switch",
     "libs/wm_api",
@@ -334,6 +336,7 @@ workspace.members = [
     "tools/map_bake",
     "libs/remote",
     "libs/remote_core",
+    "libs/tree_bundle",
     "libs/devhub",
     "libs/devhub/client",
     "libs/devhub/stores",
@@ -431,19 +434,24 @@ workspace.members = [
     "os/arm64_softvm",
     "os/arm64_softvm_host",
     "os/drivers/audio/intel_hda",
+    "os/drivers/audio/rk3566_audio",
     # Source drivers of the RK3399 / DHO900 board (no_std + alloc, host-tested with mock hardware)
     "os/platforms/rk3399/drivers/rk3399_pcie_xdma",
     "os/platforms/rk3399/drivers/dho900_fpga",
     "os/platforms/rk3399/drivers/rk3399_display",
     "os/platforms/rk3399/drivers/dho900_input",
     "os/platforms/rk3399/drivers/rk3399_net_usb",
+    "os/platforms/rk3399/drivers/rk3399_vepu",
     "os/platforms/rk3399/drivers/rk3399_dwc3_gadget",
     "os/drivers/usb/usb_hid",
     "os/drivers/usb/usb_midi",
     "os/drivers/usb/usb_cdc_acm",
     "os/drivers/usb/usb_msc",
     "os/drivers/usb/usb_cdc_net",
+    "os/drivers/usb/usb_wifi_rtl8822bu",
     "os/drivers/usb/usb_printer",
+    # USB device role on a DWC3 controller (no_std without alloc, #![forbid(unsafe_code)])
+    "os/drivers/usb/dwc3_gadget",
     # Source drivers of Apple Silicon M1..M5 (no_std + alloc, host-tested with mock hardware)
     "os/platforms/apple/drivers/apple_dart",
     "os/platforms/apple/drivers/apple_bcm57762",
@@ -456,10 +464,21 @@ workspace.members = [
     "os/platforms/apple/drivers/apple_ave",
     "os/platforms/apple/drivers/apple_avd",
     "os/platforms/apple/drivers/apple_scaler",
+    "os/platforms/apple/drivers/apple_typec",
+    "os/platforms/apple/drivers/apple_usb4",
+    "os/platforms/apple/drivers/apple_audio",
     # Source drivers of x86_64 PC motherboards (no_std, host-tested with mock hardware)
     "os/drivers/net/intel_nic",
     # Intel iwlwifi Wi-Fi and USB Bluetooth for workstations and laptops (no_std + alloc, host-tested with mock hardware)
     "os/drivers/net/wireless",
+    # RK3566 MIPI CSI-2 camera capture (no_std, no alloc, host-tested with mock hardware)
+    "os/drivers/camera/rk3566_csi",
+    # RK3566 VEPU540 H.264 encoder (no_std, no alloc, host-tested with mock hardware)
+    "os/drivers/video/rk3566_vepu540",
+    # RK3566 RKNPU2 neural accelerator and its IOMMU (no_std, no alloc, host-tested with mock hardware)
+    "os/drivers/npu/rknpu2",
+    # Face finder, lip and sound matcher, and gaze of a robot's head (no_std + alloc, #![forbid(unsafe_code)])
+    "os/drivers/vision/face_reflex",
     # On-demand JIT USB filesystem foundation crates (no_std + alloc, #![forbid(unsafe_code)])
     "os/drivers/fs/fs_common",
     "os/drivers/fs/fs_mpfs",
@@ -472,6 +491,12 @@ workspace.members = [
     # Class-compliant USB Audio (UAC 1.0/2.0) and Video (UVC 1.1/1.5) drivers (no_std + alloc, #![forbid(unsafe_code)])
     "os/drivers/usb/usb_audio",
     "os/drivers/usb/usb_video",
+    # Peripheral drivers over a bus trait: servos and sensors (no_std without alloc, #![forbid(unsafe_code)])
+    "os/drivers/motion/duck_ctl",
+    "os/drivers/motion/dxl2",
+    "os/drivers/motion/microduck_runtime",
+    "os/drivers/sensors/lsm6dsv16x",
+    "os/drivers/sensors/vl53l8cx",
     # === optional app repositories ===
     # Core apps ensure this glob always matches. Each repository cloned
     # into apps/<name> joins through its root package and that package's
@@ -587,7 +612,7 @@ workspace.exclude = [
     "os/kernel",
     "os/kvm_run",
     "os/std_shim",
-    "os/jit_host",
+    "os/relax_host",
 ]
 
 workspace.resolver = "2"
@@ -629,6 +654,7 @@ relax-types = { path = "libs/relax/types", version = "0.1.0" }
 relax-provided-fixture = { path = "tools/run/fixture", version = "0.1.0" }
 makepad-live-id = { path = "libs/live_id", version = "1.0.0" }
 makepad-stack = { path = "libs/stack", version = "1.0.0" }
+makepad-stack-budget = { path = "libs/stack_budget", version = "0.1.0" }
 makepad-remote = { path = "libs/remote", version = "0.1.0" }
 makepad-remote-core = { path = "libs/remote_core", version = "0.1.0" }
 makepad-strict-json = { path = "libs/strict_json", version = "0.1.0" }
@@ -667,6 +693,8 @@ makepad-phys-dsp = { path = "libs/phys_dsp", version = "0.1.0" }
 makepad-phys-instruments = { path = "libs/phys_instruments", version = "0.1.0" }
 makepad-audio-decode = { path = "libs/audio_decode", version = "0.1.0" }
 makepad-audio-synth = { path = "libs/audio_synth", version = "0.1.0" }
+makepad-bigint = { path = "libs/bigint", version = "0.1.0" }
+makepad-maths-core = { path = "libs/maths", version = "0.1.0" }
 makepad-script = { path = "platform/script", version = "1.0.0" }
 makepad-csg = { path = "libs/csg/csg", version = "0.1.0" }
 

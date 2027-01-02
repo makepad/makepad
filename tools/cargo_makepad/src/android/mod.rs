@@ -38,8 +38,8 @@ pub struct ManifestArgs<'a> {
     /// .so files will load on. Defaults to 26 (Android 8.0).
     pub sdk_version: usize,
     /// `android:targetSdkVersion` — runtime-behavior compatibility level.
-    /// Required ≥34/35 by Play Store; orthogonal from `sdk_version`. Defaults
-    /// to 35 (Android 15).
+    /// The Play Store requires a recent one; orthogonal from `sdk_version`.
+    /// Defaults to 36 (Android 16).
     pub target_sdk_version: usize,
     pub has_icon: bool,
     pub version_code: u32,

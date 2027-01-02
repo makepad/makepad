@@ -1,6 +1,6 @@
 use super::sdk::{AndroidSDKUrls, BUILD_TOOLS_DIR, BUNDLETOOL_JAR_REL, PLATFORMS_DIR};
 use crate::android::{AndroidConfig, AndroidTarget, AndroidVariant, HostOs, ManifestArgs};
-use crate::font_assets::{is_font_path, remove_existing_fonts, FontAssetManifest, FontPackage};
+use crate::font_assets::{is_font_path, remove_existing_fonts, FontAssetManifest, FontPackage, FONT_EXTENSIONS};
 use crate::makepad_shell::*;
 use crate::utils::*;
 use makepad_zip_file::*;
@@ -331,8 +331,8 @@ fn host_bin_name(host_os: HostOs, bin_filename: &str, windows_extension: &str) -
     }
 }
 
-/// The `RUSTFLAGS` an Android `cargo rustc` for `android_target` runs with:
-/// the caller's flags, `-C prefer-dynamic` when asked, the
+/// The `RUSTFLAGS` an Android `cargo rustc` for `android_target` runs with: our defaults
+/// (a build ID, NEON on armv7), the caller's flags, which come later and win, `-C prefer-dynamic` when asked, the
 /// `--cfg android_target="<arch>"` the platform crate reads, and, when
 /// `allow_features`, `-Z allow-features=`: under the workspace's `RUSTC_BOOTSTRAP=1`
 /// (.cargo/config.toml) RUSTFLAGS replaces the config's flags, so the build adds it
@@ -344,22 +344,23 @@ pub fn android_rustflags(
     allow_features: bool,
 ) -> String {
     let cfg_flag = format!("--cfg android_target=\"{}\"", android_target.to_str());
-    match android_target {
-        // armeabi-v7a: every device of the ABI has NEON, and the NDK's C and C++ builds use it by
-        // default, but rustc's armv7-linux-androideabi target turns it off. It goes in front of the
-        // caller's flags, so a caller's own `-C target-feature=-neon` comes later and wins. (rustc
-        // may note that `neon` is not a stable target feature on 32-bit Arm; the flag applies.)
-        AndroidTarget::armv7 => {
-            let existing = existing.map(str::trim).filter(|flags| !flags.is_empty());
-            let with_neon = match existing {
-                Some(flags) => format!("{ARMV7_NEON_FLAG} {flags}"),
-                None => ARMV7_NEON_FLAG.to_string(),
-            };
-            compose_android_rustflags(Some(&with_neon), &cfg_flag, prefer_dynamic, allow_features)
-        }
-        _ => compose_android_rustflags(existing, &cfg_flag, prefer_dynamic, allow_features),
+    let mut flags = vec![BUILD_ID_FLAG];
+    // armeabi-v7a: every device of the ABI has NEON, and the NDK's C and C++ builds use it by
+    // default, but rustc's armv7-linux-androideabi target turns it off. (rustc may note that
+    // `neon` is not a stable target feature on 32-bit Arm; the flag applies.)
+    if matches!(android_target, AndroidTarget::armv7) {
+        flags.push(ARMV7_NEON_FLAG);
     }
+    flags.extend(existing.map(str::trim).filter(|flags| !flags.is_empty()));
+    compose_android_rustflags(Some(&flags.join(" ")), &cfg_flag, prefer_dynamic, allow_features)
 }
+
+/// The NDK's clang links no build ID on its own. A crash report names a library by it, and the
+/// Play Console finds the library's symbols with it.
+const BUILD_ID_FLAG: &str = "-C link-arg=-Wl,--build-id=sha1";
+
+/// The JIT host's library (`makepad-run-android`): packaged as linked.
+const JIT_HOST_LIB: &str = "makepad";
 
 const ARMV7_NEON_FLAG: &str = "-C target-feature=+neon";
 
@@ -1313,6 +1314,34 @@ fn build_r_class(
     Ok(())
 }
 
+/// Makepad's own Java classes, each in `<class>.java`, compiled into every app.
+const MAKEPAD_JAVA_CLASSES: &[&str] = &[
+    "MakepadNative",
+    "MakepadA11yProvider",
+    "MakepadActivity",
+    "NativeLayerContainer",
+    "MakepadInputConnection",
+    "MakepadNetwork",
+    "MakepadSpeech",
+    "MakepadSocketStream",
+    "MakepadWebSocket",
+    "MakepadWebSocketReader",
+    "ByteArrayMediaDataSource",
+    "VideoPlayer",
+    "VideoPlayerRunnable",
+    "OesDecodeSurface",
+    "H264Encoder",
+    // makepad-network's P-256 and TLS server (fleet identity) over Java security, for every app
+    "FleetTls",
+    "MakepadFileProvider",
+    // components that run the app's Rust without its Activity (an app declares the ones it uses)
+    "MakepadBackground",
+    "MakepadReceiver",
+    "MakepadIntentActivity",
+    "MakepadJobService",
+    "MakepadKeepAliveService",
+];
+
 fn compile_java(
     sdk_dir: &Path,
     build_paths: &BuildPaths,
@@ -1332,36 +1361,9 @@ fn compile_java(
     let makepad_java_classes_dir = &cargo_manifest_dir
         .join("src/android/java/")
         .join(makepad_package_path);
-    let java_sources = vec![
-        r_class_path.clone(),
-        makepad_java_classes_dir.join("MakepadNative.java"),
-        makepad_java_classes_dir.join("MakepadA11yProvider.java"),
-        makepad_java_classes_dir.join("MakepadActivity.java"),
-        makepad_java_classes_dir.join("NativeLayerContainer.java"),
-        makepad_java_classes_dir.join("MakepadInputConnection.java"),
-        makepad_java_classes_dir.join("MakepadNetwork.java"),
-        makepad_java_classes_dir.join("MakepadSpeech.java"),
-        makepad_java_classes_dir.join("MakepadSocketStream.java"),
-        makepad_java_classes_dir.join("MakepadWebSocket.java"),
-        makepad_java_classes_dir.join("MakepadWebSocketReader.java"),
-        makepad_java_classes_dir.join("ByteArrayMediaDataSource.java"),
-        makepad_java_classes_dir.join("VideoPlayer.java"),
-        makepad_java_classes_dir.join("VideoPlayerRunnable.java"),
-        makepad_java_classes_dir.join("OesDecodeSurface.java"),
-        makepad_java_classes_dir.join("H264Encoder.java"),
-        // makepad-network's P-256 and TLS server (fleet identity) over Java security, for every app
-        makepad_java_classes_dir.join("FleetTls.java"),
-        makepad_java_classes_dir.join("MakepadFileProvider.java"),
-        // components that run the app's Rust without its Activity (an app declares the ones it uses)
-        makepad_java_classes_dir.join("MakepadBackground.java"),
-        makepad_java_classes_dir.join("MakepadReceiver.java"),
-        makepad_java_classes_dir.join("MakepadIntentActivity.java"),
-        makepad_java_classes_dir.join("MakepadJobService.java"),
-        makepad_java_classes_dir.join("MakepadKeepAliveService.java"),
-        build_paths.java_file.clone(),
-        build_paths.xr_file.clone(),
-    ];
-    let mut java_sources = java_sources;
+    let mut java_sources = vec![r_class_path];
+    java_sources.extend(MAKEPAD_JAVA_CLASSES.iter().map(|class| makepad_java_classes_dir.join(format!("{class}.java"))));
+    java_sources.extend([build_paths.java_file.clone(), build_paths.xr_file.clone()]);
     java_sources.extend(extra_sources.iter().cloned());
 
     let mut hasher = DefaultHasher::new();
@@ -1873,6 +1875,9 @@ fn add_rust_library(
         build_dir = Some(current_build_dir.clone());
         let dst_lib = build_paths.out_dir.join(binary_path.clone());
         cp(&src_lib, &dst_lib, false)?;
+        if profile != "debug" && underscore_target != JIT_HOST_LIB {
+            strip_shipped(&dst_lib, &src_lib, true)?;
+        }
 
         shell_env_cap(
             &[],
@@ -1961,6 +1966,7 @@ fn add_resources(
     variant: &AndroidVariant,
     font_manifest: &FontAssetManifest,
     urls: &AndroidSDKUrls,
+    args: &[String],
 ) -> Result<(), String> {
     let mut assets_to_add: Vec<String> = Vec::new();
     let package_root = build_paths.out_dir.join("assets/makepad");
@@ -1990,7 +1996,7 @@ fn add_resources(
                 &mut font_package,
             )?;
         }
-        let deps = get_crate_dep_dirs(build_crate, &build_dir, &android_targets[0].toolchain());
+        let deps = get_crate_dep_dirs(build_crate, &build_dir, &android_targets[0].toolchain(), args);
         for (name, dep_dir) in deps.iter() {
             if !done.insert(name.clone()) {
                 continue;
@@ -2230,6 +2236,7 @@ pub fn sign_apk_debug(sdk_dir: &Path, urls: &AndroidSDKUrls, apk: &Path) -> Resu
 struct AabPaths {
     staged_assets_dir: PathBuf,
     staged_libs_dir: PathBuf,
+    symbols_dir: PathBuf,
     compiled_res_zip: PathBuf,
     proto_apk: PathBuf,
     base_module_dir: PathBuf,
@@ -2249,6 +2256,7 @@ fn prepare_aab_paths(build_crate: &str, app_label: &str) -> Result<AabPaths, Str
 
     let staged_assets_dir = aab_dir.join("assets");
     let staged_libs_dir = aab_dir.join("lib");
+    let symbols_dir = aab_dir.join("symbols");
     let compiled_res_zip = aab_dir.join("compiled_res.zip");
     let proto_apk = aab_dir.join("base_proto.apk");
     let base_module_dir = aab_dir.join("base");
@@ -2261,6 +2269,7 @@ fn prepare_aab_paths(build_crate: &str, app_label: &str) -> Result<AabPaths, Str
     Ok(AabPaths {
         staged_assets_dir,
         staged_libs_dir,
+        symbols_dir,
         compiled_res_zip,
         proto_apk,
         base_module_dir,
@@ -2323,6 +2332,7 @@ fn stage_aab_assets(
     android_targets: &[AndroidTarget],
     variant: &AndroidVariant,
     font_manifest: &FontAssetManifest,
+    args: &[String],
 ) -> Result<(), String> {
     remove_existing_fonts(&assets_root.join("makepad"))?;
     let mut font_package = FontPackage::new(font_manifest);
@@ -2342,7 +2352,7 @@ fn stage_aab_assets(
         &mut font_package,
     )?;
 
-    let deps = get_crate_dep_dirs(build_crate, build_dir, &android_targets[0].toolchain());
+    let deps = get_crate_dep_dirs(build_crate, build_dir, &android_targets[0].toolchain(), args);
     for (name, dep_dir) in deps.iter() {
         stage_makepad_assets_subdir(
             assets_root,
@@ -2496,6 +2506,9 @@ fn stage_aab_native_libs(
         build_dir = Some(current_build_dir.clone());
         let dst_lib = libs_root.join(abi).join("libmakepad.so");
         cp(&src_lib, &dst_lib, false)?;
+        if profile != "debug" && underscore_target != JIT_HOST_LIB {
+            strip_shipped(&dst_lib, &src_lib, true)?;
+        }
 
         stage_ndk_shared_deps_for_so(
             sdk_dir,
@@ -2521,6 +2534,61 @@ fn stage_aab_native_libs(
         cp(&quest_openxr_loader(), &libs_root.join("arm64-v8a/libopenxr_loader.so"), false)?;
     }
     Ok(build_dir.unwrap())
+}
+
+/// Whether an ELF file has the full symbol table (`SHT_SYMTAB`), which stripping takes out.
+fn has_symbol_table(elf: &[u8]) -> bool {
+    fn number(elf: &[u8], at: usize, len: usize) -> Option<usize> {
+        let bytes = elf.get(at..at.checked_add(len)?)?;
+        usize::try_from(bytes.iter().rev().fold(0u64, |value, byte| value << 8 | u64::from(*byte))).ok()
+    }
+    const SHT_SYMTAB: usize = 2;
+    let search = || {
+        // where the section headers start, their size and their count, in ELF32 and in ELF64
+        let (start, stride, count) = match elf.get(..6)? {
+            b"\x7fELF\x01\x01" => (number(elf, 0x20, 4)?, number(elf, 0x2e, 2)?, number(elf, 0x30, 2)?),
+            b"\x7fELF\x02\x01" => (number(elf, 0x28, 8)?, number(elf, 0x3a, 2)?, number(elf, 0x3c, 2)?),
+            _ => return None,
+        };
+        (0..count).find(|i| start.checked_add(i * stride + 4).and_then(|at| number(elf, at, 4)) == Some(SHT_SYMTAB))
+    };
+    search().is_some()
+}
+
+/// The symbols of the bundle's app library for each ABI, as (path in the bundle's metadata, file).
+/// The Play Console names the frames of native crashes with them; no device downloads them.
+fn collect_aab_symbols(
+    underscore_target: &str,
+    symbols_root: &Path,
+    android_targets: &[AndroidTarget],
+    args: &[String],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let profile = get_profile_from_args(args);
+    // a debug build ships its symbols in the library
+    if profile == "debug" {
+        return Ok(Vec::new());
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let target_dir = cargo_target_dir(&cwd);
+    let mut symbols = Vec::new();
+    for android_target in android_targets {
+        let abi = android_target.abi_identifier();
+        let built = target_dir.join(format!("{}/{profile}/lib{underscore_target}.so", android_target.toolchain()));
+        let elf = fs::read(&built).map_err(|e| format!("Can't read {built:?}: {e}"))?;
+        if !has_symbol_table(&elf) {
+            println!("  No native symbols for {abi}: profile {profile} strips them");
+            continue;
+        }
+        let dir = symbols_root.join(abi);
+        mkdir(&dir)?;
+        let file = dir.join("libmakepad.so.sym");
+        if !copy_symbols(&built, &file)? {
+            println!("  No native symbols for {abi}: this toolchain has no rust-objcopy");
+            continue;
+        }
+        symbols.push((format!("com.android.tools.build.debugsymbols/{abi}/libmakepad.so.sym"), file));
+    }
+    Ok(symbols)
 }
 
 fn aapt2_compile_resources(
@@ -2668,9 +2736,21 @@ fn assemble_aab_base_module(
     Ok(())
 }
 
+/// The bundle's `BundleConfig.json`: the APKs made from it store fonts uncompressed, as our own
+/// APKs do, so the app maps them from the APK. The globs are case-sensitive.
+fn aab_bundle_config() -> String {
+    let globs = FONT_EXTENSIONS.iter()
+        .flat_map(|extension| [extension.to_string(), extension.to_ascii_uppercase()])
+        .map(|extension| format!("\"assets/**.{extension}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{\"compression\": {{\"uncompressedGlob\": [{globs}]}}}}\n")
+}
+
 fn run_bundletool_build_bundle(
     sdk_dir: &Path,
     base_zip: &Path,
+    symbols: &[(String, PathBuf)],
     aab_path: &Path,
 ) -> Result<(), String> {
     let java_home = sdk_dir.join("openjdk");
@@ -2687,17 +2767,26 @@ fn run_bundletool_build_bundle(
     let cwd = std::env::current_dir().unwrap();
     let modules_arg = format!("--modules={}", base_zip.display());
     let output_arg = format!("--output={}", aab_path.display());
+    let config = base_zip.with_file_name("BundleConfig.json");
+    write_text(&config, &aab_bundle_config())?;
+    let config_arg = format!("--config={}", config.display());
+    let metadata_args: Vec<String> = symbols.iter()
+        .map(|(bundle_path, file)| format!("--metadata-file={bundle_path}:{}", file.display()))
+        .collect();
+    let mut args = vec![
+        "-jar",
+        bundletool.to_str().unwrap(),
+        "build-bundle",
+        &modules_arg,
+        &config_arg,
+        &output_arg,
+    ];
+    args.extend(metadata_args.iter().map(String::as_str));
     shell_env_cap(
         &[("JAVA_HOME", java_home.to_str().unwrap())],
         &cwd,
         java_home.join("bin/java").to_str().unwrap(),
-        &[
-            "-jar",
-            bundletool.to_str().unwrap(),
-            "build-bundle",
-            &modules_arg,
-            &output_arg,
-        ],
+        &args,
     )?;
     Ok(())
 }
@@ -2868,6 +2957,13 @@ pub fn build_aab(
         urls,
     )?;
 
+    let symbols = collect_aab_symbols(
+        &underscore_build_crate,
+        &aab_paths.symbols_dir,
+        android_targets,
+        args,
+    )?;
+
     // Stage assets (mirrors `add_resources` / `add_assets_dir_to_apk` / font logic).
     stage_aab_assets(
         build_crate,
@@ -2876,6 +2972,7 @@ pub fn build_aab(
         android_targets,
         variant,
         &font_manifest,
+        args,
     )?;
 
     // aapt2 compile + link --proto-format. Assets are picked up via -A. The link
@@ -2919,7 +3016,7 @@ pub fn build_aab(
     )?;
 
     // bundletool build-bundle
-    run_bundletool_build_bundle(sdk_dir, &aab_paths.base_module_zip, &aab_paths.dst_aab)?;
+    run_bundletool_build_bundle(sdk_dir, &aab_paths.base_module_zip, &symbols, &aab_paths.dst_aab)?;
 
     // Sign with jarsigner if a keystore was provided (or default).
     if let Some(opts) = &signing {
@@ -3049,6 +3146,7 @@ pub fn build(
         variant,
         &font_manifest,
         urls,
+        args,
     )?;
     build_zipaligned_apk(sdk_dir, &build_paths, urls)?;
     sign_apk(sdk_dir, &build_paths, urls)?;
@@ -3501,13 +3599,13 @@ pub fn build_host(
     build_dex(sdk_dir, &build_paths, urls)?;
     build_unaligned_apk(sdk_dir, &build_paths, urls)?;
     let build_args = vec!["--release".to_string()];
-    let build_dir = add_rust_library(sdk_dir, host_os, "makepad", &build_paths, android_targets, &build_args, variant, urls)?;
+    let build_dir = add_rust_library(sdk_dir, host_os, JIT_HOST_LIB, &build_paths, android_targets, &build_args, variant, urls)?;
     // the executable build scripts run as: only an app may exec from its native-library directory
     let exe_path = format!("lib/{abi}/libmakepad_exe.so");
     cp(&release_dir.join("makepad_exe"), &build_paths.out_dir.join(&exe_path), false)?;
     shell_env_cap(&[], &build_paths.out_dir, aapt_path(sdk_dir, urls).to_str().unwrap(), &["add", build_paths.dst_unaligned_apk.to_str().unwrap(), &exe_path])?;
     let packages: Vec<&str> = host.apps.iter().map(|a| a.package.as_str()).collect();
-    add_resources(sdk_dir, &packages, &build_paths, &build_dir, android_targets, variant, &font_manifest, urls)?;
+    add_resources(sdk_dir, &packages, &build_paths, &build_dir, android_targets, variant, &font_manifest, urls, &[])?;
 
     // 4. the source archive and what to run, then align and sign
     let mut conf = String::new();
@@ -3923,12 +4021,25 @@ mod tests {
     use super::{
         android_rustflags, compose_android_rustflags, host_key_statics_check, host_min_sdk,
         parse_adb_devices, parse_ip_addr_show, parse_ip_route, stage_makepad_assets_subdir,
-        thread_local_owner, with_app_meta_data, AndroidTarget,
+        thread_local_owner, with_app_meta_data, AndroidTarget, MAKEPAD_JAVA_CLASSES,
     };
     use crate::font_assets::{FontAssetManifest, FontPackage};
     use std::{fs, sync::atomic::{AtomicU64, Ordering}};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    /// Every Java file of ours is compiled into the app: a new one has to be in the list.
+    #[test]
+    fn the_java_class_list_names_every_file() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/src/android/java/dev/makepad/android");
+        let mut files: Vec<String> = fs::read_dir(folder).unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().to_str()?.strip_suffix(".java").map(String::from))
+            .collect();
+        let mut listed = MAKEPAD_JAVA_CLASSES.to_vec();
+        files.sort();
+        listed.sort();
+        assert_eq!(listed, files);
+    }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -4131,6 +4242,43 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     }
 
     #[test]
+    fn has_symbol_table_tells_a_stripped_library() {
+        use super::has_symbol_table;
+
+        let mut elf = key_statics_elf(&["symbol"]);
+        assert!(has_symbol_table(&elf));
+        elf[128 + 4..128 + 8].copy_from_slice(&11u32.to_le_bytes()); // only SHT_DYNSYM
+        assert!(!has_symbol_table(&elf));
+
+        // ELF32, as armeabi-v7a libraries are: a null section, then the symbol table
+        let mut elf32 = vec![0; 52 + 2 * 40];
+        elf32[..6].copy_from_slice(b"\x7fELF\x01\x01");
+        elf32[0x20..0x24].copy_from_slice(&52u32.to_le_bytes());
+        elf32[0x2e..0x30].copy_from_slice(&40u16.to_le_bytes());
+        elf32[0x30..0x32].copy_from_slice(&2u16.to_le_bytes());
+        assert!(!has_symbol_table(&elf32));
+        elf32[52 + 40 + 4] = 2;
+        assert!(has_symbol_table(&elf32));
+
+        assert!(!has_symbol_table(&elf32[..60]), "section headers cut off");
+        assert!(!has_symbol_table(b"no library"));
+    }
+
+    #[test]
+    fn aab_config_stores_the_fonts_our_apks_store() {
+        use makepad_micro_serde::{DeJson, JsonValue};
+
+        let config = JsonValue::deserialize_json(&super::aab_bundle_config()).unwrap();
+        let Some(JsonValue::Array(globs)) = config.key("compression").and_then(|c| c.key("uncompressedGlob")) else {
+            panic!("no list of globs: {config:?}");
+        };
+        for extension in ["ttf", "otf", "ttc", "TTF"] {
+            let glob = format!("assets/**.{extension}");
+            assert!(globs.iter().any(|g| g.string() == Some(&glob)), "{glob} missing");
+        }
+    }
+
+    #[test]
     fn host_key_statics_check_is_zero_or_fail() {
         let std_only = key_statics_elf(&[
             HOST_KEY_STATICS[1].0, HOST_KEY_STATICS[3].0, "ordinary_symbol",
@@ -4208,27 +4356,29 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     #[test]
     fn android_rustflags_enable_neon_on_armv7_only_and_ahead_of_the_callers_flags() {
         let cfg = |arch: &str| format!("--cfg android_target=\"{arch}\" -Z allow-features=");
+        const BUILD_ID: &str = "-C link-arg=-Wl,--build-id=sha1";
         // armv7: NEON first, so a caller's `-neon` later in the line wins
         assert_eq!(
             android_rustflags(None, &AndroidTarget::armv7, false, true),
-            format!("-C target-feature=+neon {}", cfg("armv7")),
+            format!("{BUILD_ID} -C target-feature=+neon {}", cfg("armv7")),
             "armv7 without caller flags"
         );
         assert_eq!(
             android_rustflags(Some("  -C target-feature=-neon -C debuginfo=1 "), &AndroidTarget::armv7, true, true),
-            format!("-C target-feature=+neon -C target-feature=-neon -C debuginfo=1 -C prefer-dynamic {}", cfg("armv7")),
+            format!("{BUILD_ID} -C target-feature=+neon -C target-feature=-neon -C debuginfo=1 -C prefer-dynamic {}", cfg("armv7")),
             "armv7 keeps the caller's flags after its own"
         );
-        // the other targets pass the caller's flags exactly as before
+        // the other targets add only the build ID, also ahead of the caller's flags
         for target in [AndroidTarget::aarch64, AndroidTarget::x86_64, AndroidTarget::i686] {
             let arch = target.to_str();
             let cfg_flag = format!("--cfg android_target=\"{arch}\"");
             for existing in [None, Some(""), Some("-C debuginfo=1")] {
+                let with_build_id = format!("{BUILD_ID} {}", existing.unwrap_or_default());
                 for prefer_dynamic in [false, true] {
                     for allow_features in [false, true] {
                         assert_eq!(
                             android_rustflags(existing, &target, prefer_dynamic, allow_features),
-                            compose_android_rustflags(existing, &cfg_flag, prefer_dynamic, allow_features),
+                            compose_android_rustflags(Some(&with_build_id), &cfg_flag, prefer_dynamic, allow_features),
                             "{arch} with {existing:?}, prefer_dynamic {prefer_dynamic}, allow_features {allow_features}"
                         );
                     }
@@ -4254,7 +4404,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
         );
         assert_eq!(
             android_rustflags(None, &AndroidTarget::armv7, false, false),
-            "-C target-feature=+neon --cfg android_target=\"armv7\""
+            "-C link-arg=-Wl,--build-id=sha1 -C target-feature=+neon --cfg android_target=\"armv7\""
         );
         for target in [AndroidTarget::aarch64, AndroidTarget::x86_64, AndroidTarget::i686] {
             assert!(!android_rustflags(None, &target, false, false).contains("-Z"), "{} on stable", target.to_str());

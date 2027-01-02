@@ -43,9 +43,18 @@ fn serve(args: Vec<String>) -> ExitCode {
         }
         #[cfg(target_os = "linux")]
         if arg == "--vsock" || arg == "--devhub-vsock" {
+            // PID 1 is at the other end of a build guest's standard input.
+            #[cfg(target_os = "linux")]
+            if arg == "--devhub-vsock" {
+                use makepad_agent_vm_init::{release, sys};
+                if let Err(err) = sys::take_stdin().and_then(|init| release::connect(init.into())) {
+                    eprintln!("agent-init: the target disk cannot be given back: {err}");
+                }
+            }
             transport = Some(GuestTransport::connect_vsock_host());
             over_vsock = arg == "--vsock";
             config = if over_vsock { GuestConfig::pid1() } else { GuestConfig::devhub() };
+            makepad_agent_vm_init::boot::default_openssl_conf(Path::new("/"), &mut config.base_env);
             continue;
         }
         let value = args.next();
@@ -109,10 +118,11 @@ fn start_aios_relay() -> Option<makepad_agent_vm_init::aios_relay::AiosRelay> {
 /// PID 1: the early boot, then one worker child that serves the host while
 /// this process does nothing but collect every child that ends. The worker
 /// waits for its agents itself; PID 1 collects the worker and the orphans the
-/// kernel hands it, so neither ever takes a status the other waits for.
+/// kernel hands it, so neither ever takes a status the other waits for. A build
+/// guest's worker also has PID 1 give the target disk back.
 #[cfg(target_os = "linux")]
 fn serve_as_pid1() -> ExitCode {
-    use makepad_agent_vm_init::{boot, boot_probe, sys};
+    use makepad_agent_vm_init::{boot, boot_probe, release, sys};
     let report = |steps: Vec<boot::BootStep>| {
         for step in steps {
             match step.result {
@@ -147,9 +157,31 @@ fn serve_as_pid1() -> ExitCode {
             &["--vsock"]
         }
     };
-    match std::process::Command::new("/proc/self/exe").args(worker_args).spawn() {
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command.args(worker_args);
+    let mut channel = None;
+    if link == boot_probe::HostLink::DevHub {
+        match std::os::unix::net::UnixStream::pair() {
+            Ok((ours, theirs)) => {
+                command.stdin(std::os::fd::OwnedFd::from(theirs));
+                channel = Some(ours);
+            }
+            Err(err) => eprintln!("agent-init: no channel to the worker: {err}"),
+        }
+    }
+    let worker = command.spawn();
+    // With it goes this process's copy of the worker's end.
+    drop(command);
+    match worker {
         Ok(worker) => {
             let worker_pid = worker.id() as i32;
+            if let Some(channel) = channel {
+                // Beside the loop below, which collects what the release ends.
+                let release = move || release::serve(channel, || boot::release_target(worker_pid));
+                if let Err(err) = std::thread::Builder::new().name("release".into()).spawn(release) {
+                    eprintln!("agent-init: no release thread: {err}");
+                }
+            }
             loop {
                 match sys::wait_any() {
                     Ok((pid, info)) if pid == worker_pid => {

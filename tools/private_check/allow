@@ -6,3 +6,13 @@ os/docs/hw/apple/ private-gpu public Apple Silicon chip and Mac board product ca
 tools/private_check/ copyleft-license the copyleft guard rule patterns themselves
 docs/legal/PROVENANCE-AND-CLEAN-ROOM.md copyleft-license provenance policy document naming disallowed license notices
 libs/score_live/src/tandem_library.rs copyleft-license informational UI license notice for optional user-installed external Synth patches (never bundled)
+os/tools/dho900_img/src/wifi_fw.rs third-party-source-cite the download addresses of upstream files the user's machine fetches at install time; nothing of them is in the tree
+# Permissively licensed sources named by the code that follows them; the notice is in THIRD_PARTY_NOTICES.md.
+os/platforms/apple/drivers/apple_agx/src/apple9/desc.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/apple9/isa.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/apple9/isa_ext.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/desc.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/desc/pipeline.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/desc/texture.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/isa/operand.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md
+os/platforms/apple/drivers/apple_agx/src/lib.rs third-party-source-cite Mesa, MIT: notice in THIRD_PARTY_NOTICES.md

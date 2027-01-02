@@ -228,6 +228,14 @@ pub fn target_mounted(mounts: &str) -> std::io::Result<bool> {
     }
 }
 
+/// Whether the target disk is still mounted there, and read-only.
+pub fn target_released(mounts: &str) -> std::io::Result<()> {
+    match top_mount(mounts, "/target") {
+        Some(("/dev/vdb", "ext4" | "ext2", options)) if options.split(',').next() == Some("ro") => Ok(()),
+        _ => Err(std::io::Error::other("/target is not the read-only /dev/vdb disk")),
+    }
+}
+
 pub fn devtmpfs_mounted(mounts: &str) -> bool {
     matches!(top_mount(mounts, "/dev"), Some((_, "devtmpfs", _)))
 }

@@ -12,10 +12,17 @@ mod evaluate;
 mod hasher;
 pub mod noise;
 pub mod placement;
+mod preview;
 mod record;
 
 pub use evaluate::{run_inline, Run, Stage, TextureSet};
 pub use hasher::Hasher64;
+pub use preview::{MapKind, RecipeMap, PREVIEW_SIZE};
+
+use std::sync::Arc;
+
+/// The largest side a recipe is made at.
+pub const MAX_SIZE: u32 = 2048;
 
 /// Values crossing the Splash boundary. References have already passed the
 /// VM's builder-ownership check; their type and index are checked on recording.
@@ -101,10 +108,14 @@ pub struct Program {
     pub seed: u32,
     pub nodes: Vec<Node>,
     pub outputs: Option<Outputs>,
+    /// How a surface of it ages where it stands: streaks, grime and damp
+    /// (0..1) and metres of splash-back. No texel depends on it, so neither
+    /// does [`Program::hash`].
+    pub ageing: [f32; 4],
 }
 
 impl Program {
-    pub fn new(size: u32, seed: u32) -> Self { Self { size, seed, nodes: Vec::new(), outputs: None } }
+    pub fn new(size: u32, seed: u32) -> Self { Self { size, seed, nodes: Vec::new(), outputs: None, ageing: [0.0; 4] } }
     pub fn validate(&self) -> Result<&Outputs, String> {
         let out = self.outputs.as_ref().ok_or("build: out: call t.out({...}) before t.build()")?;
         for (arg, index, color) in [("base_color", out.base_color, true), ("height", out.height, false), ("roughness", out.roughness, false)] {

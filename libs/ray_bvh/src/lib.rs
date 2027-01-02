@@ -34,7 +34,7 @@ mod tree;
 
 pub use ray::{RayPrep, Tri};
 pub use shader::register;
-pub use tree::{leaf_code, node_texels, FlatNode};
+pub use tree::{leaf_code, node_texels, nodes_facing, FlatNode};
 
 #[cfg(test)]
 extern crate self as makepad_ray_bvh;
