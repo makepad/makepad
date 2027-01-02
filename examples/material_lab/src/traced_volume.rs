@@ -67,13 +67,13 @@ impl VolumeFixture {
         let palette = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
             width: 256, height: 12, data: Some(palette), updated: TextureUpdated::Full,
         });
-        let mut bindings = vec![(live_id!(trace_palette), palette)];
+        let mut bindings = vec![(id!(trace_palette), palette)];
         let textures = cx.gpu_info().volume_caps().r8_unorm.then(|| {
             let mut upload = |extent, data| Texture::new_volume(cx, VolumeDesc { extent, format: VolumeFormat::R8Unorm }, data)
                 .expect("room R8 atlas");
             let material = upload(DIMS, cells.clone());
             let occupancy = upload(DIMS.map(|n| n / 4), coarse.clone());
-            bindings.extend([(live_id!(trace_volume), material.clone()), (live_id!(trace_coarse), occupancy.clone())]);
+            bindings.extend([(id!(trace_volume), material.clone()), (id!(trace_coarse), occupancy.clone())]);
             [material, occupancy]
         });
         recipe.textures = bindings.into();
@@ -173,7 +173,7 @@ impl VolumeSeries {
             let shader = script_eval!(vm, { mod.widgets.LabClockHold });
             DrawQuad::script_from_value(vm, shader)
         });
-        quad.draw_vars.set_uniform(cx, live_id!(iters), &[iters as f32]);
+        quad.draw_vars.set_uniform(cx, id!(iters), &[iters as f32]);
         Self {
             clock_hold_pass, list: DrawList::new(cx), quad, iters, warmup: 0,
             hold_ms: Vec::with_capacity(WARMUP_FRAMES), camera: VolumeCamera::Outside,

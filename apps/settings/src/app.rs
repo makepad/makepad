@@ -10,28 +10,28 @@ use makepad_wm_api::{WmEvent, WmRequest};
 use makepad_widgets::*;
 
 const NAV: [(LiveId, Pane); 10] = [
-    (live_id!(nav_wallpaper), Pane::Wallpaper),
-    (live_id!(nav_menubar), Pane::MenuBar),
-    (live_id!(nav_dock), Pane::DesktopDock),
-    (live_id!(nav_displays), Pane::Displays),
-    (live_id!(nav_sound), Pane::Sound),
-    (live_id!(nav_network), Pane::Network),
-    (live_id!(nav_printers), Pane::Printers),
-    (live_id!(nav_storage), Pane::Storage),
-    (live_id!(nav_privacy), Pane::Privacy),
-    (live_id!(nav_general), Pane::General),
+    (id!(nav_wallpaper), Pane::Wallpaper),
+    (id!(nav_menubar), Pane::MenuBar),
+    (id!(nav_dock), Pane::DesktopDock),
+    (id!(nav_displays), Pane::Displays),
+    (id!(nav_sound), Pane::Sound),
+    (id!(nav_network), Pane::Network),
+    (id!(nav_printers), Pane::Printers),
+    (id!(nav_storage), Pane::Storage),
+    (id!(nav_privacy), Pane::Privacy),
+    (id!(nav_general), Pane::General),
 ];
 
 /// The cards the search can leave out, with the heading over each.
 const CARDS: [(&str, LiveId, LiveId); 8] = [
-    ("card_appearance", live_id!(card_appearance), live_id!(card_appearance_heading)),
-    ("card_wallpaper", live_id!(card_wallpaper), live_id!(card_wallpaper_heading)),
-    ("card_modules", live_id!(card_modules), live_id!(card_modules_heading)),
-    ("card_clock", live_id!(card_clock), live_id!(card_clock_heading)),
-    ("card_access", live_id!(card_access), live_id!(card_access_heading)),
-    ("card_dock", live_id!(card_dock), live_id!(card_dock_heading)),
-    ("card_desktop", live_id!(card_desktop), live_id!(card_desktop_heading)),
-    ("card_input", live_id!(card_input), live_id!(card_input_heading)),
+    ("card_appearance", id!(card_appearance), id!(card_appearance_heading)),
+    ("card_wallpaper", id!(card_wallpaper), id!(card_wallpaper_heading)),
+    ("card_modules", id!(card_modules), id!(card_modules_heading)),
+    ("card_clock", id!(card_clock), id!(card_clock_heading)),
+    ("card_access", id!(card_access), id!(card_access_heading)),
+    ("card_dock", id!(card_dock), id!(card_dock_heading)),
+    ("card_desktop", id!(card_desktop), id!(card_desktop_heading)),
+    ("card_input", id!(card_input), id!(card_input_heading)),
 ];
 
 /// The pane that `WmEvent::Open` or a launch argument names: `pane:<name>`.
@@ -56,6 +56,9 @@ pub struct SettingsView {
     /// The desktop was told a hardware page is up, so it keeps it current.
     #[rust]
     watching_hardware: bool,
+    /// Runs out as the minute the page's clocks show ends.
+    #[rust]
+    minute: Timer,
     /// The desktop was told the printers page is up, so it looks for printers.
     #[rust]
     watching: bool,
@@ -200,11 +203,11 @@ impl SettingsView {
         }
         self.view.widget(cx, ids!(no_results)).set_visible(cx, found.is_empty());
         for (id, on) in [
-            (live_id!(page_wallpaper), self.pane == Pane::Wallpaper),
-            (live_id!(page_menubar), self.pane == Pane::MenuBar),
-            (live_id!(page_dock), self.pane == Pane::DesktopDock),
-            (live_id!(page_printers), self.pane == Pane::Printers),
-            (live_id!(page_hardware), hardware::is_hardware(self.pane)),
+            (id!(page_wallpaper), self.pane == Pane::Wallpaper),
+            (id!(page_menubar), self.pane == Pane::MenuBar),
+            (id!(page_dock), self.pane == Pane::DesktopDock),
+            (id!(page_printers), self.pane == Pane::Printers),
+            (id!(page_hardware), hardware::is_hardware(self.pane)),
         ] {
             self.view.widget(cx, &[id]).set_visible(cx, on);
         }
@@ -274,8 +277,6 @@ impl SettingsView {
                 changed = true;
             }
         }
-        // search moves between panes too
-        self.watch_pages(cx);
         if self.view.button(cx, ids!(back)).clicked(actions) {
             self.on_page = false;
             changed = true;
@@ -332,6 +333,10 @@ impl Widget for SettingsView {
             }
             _ => {}
         }
+        if self.minute.is_event(event).is_some() {
+            self.minute = Timer::empty();
+            self.view.widget(cx, ids!(hardware_list)).redraw(cx);
+        }
         if self.pane == Pane::Wallpaper {
             if let Some(paths) = wallpaper::drop_on(&self.view, cx, event) {
                 wallpaper::import(cx, &mut self.wall, &self.model, paths);
@@ -339,12 +344,13 @@ impl Widget for SettingsView {
                 self.view.redraw(cx);
             }
         }
-        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
-        self.on_actions(cx, &actions);
-        if let Event::Actions(incoming) = event {
-            self.on_actions(cx, incoming);
+        // What the page's widgets say comes back as `Event::Actions`, and is answered only there:
+        // one click, one request.
+        self.view.handle_event(cx, event, scope);
+        if let Event::Actions(actions) = event {
+            self.on_actions(cx, actions);
         }
-        cx.extend_actions(actions);
+        self.watch_pages(cx);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -370,6 +376,10 @@ impl Widget for SettingsView {
                     wallpaper::draw_list(&self.view, cx, scope, &mut list, uid, &self.model, &mut self.wall);
                 }
             }
+        }
+        let clocks = self.pane == Pane::General && self.model.hardware.as_ref().is_some_and(|h| h.time_zone.is_some());
+        if clocks && self.minute.is_empty() {
+            self.minute = cx.start_timeout(60.05 - Cx::time_now().rem_euclid(60.0));
         }
         DrawStep::done()
     }
@@ -430,7 +440,7 @@ script_mod! {
                 nav_sound := NavRow{line.body.title.text: "Sound" line.body.badge.draw_bg.color: #xff375f line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/sound.svg")}
                 nav_network := NavRow{line.body.title.text: "Network & Bluetooth" line.body.badge.draw_bg.color: #x2ea44f line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/network.svg")}
                 nav_printers := NavRow{line.body.title.text: "Printers & Scanners" line.body.badge.draw_bg.color: #x636366 line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/printers.svg")}
-                nav_storage := NavRow{line.body.title.text: "Storage & JIT" line.body.badge.draw_bg.color: #xe0871c line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/storage.svg")}
+                nav_storage := NavRow{line.body.title.text: "Storage & Relax" line.body.badge.draw_bg.color: #xe0871c line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/storage.svg")}
                 nav_privacy := NavRow{line.body.title.text: "AI OS & Privacy" line.body.badge.draw_bg.color: #x8e5ad8 line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/privacy.svg")}
                 nav_general := NavRow{line.body.title.text: "General & Updates" line.body.badge.draw_bg.color: #x8e8e93 line.body.badge.icon.draw_icon.svg: crate_resource("self:resources/icons/general.svg")}
                 no_results := SettingsNote{visible: false text: "No settings found" padding: 8}

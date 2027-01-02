@@ -15,22 +15,22 @@ const CHOICES: [MenuBarVisibility; 4] = [
 fn modules() -> [(LiveId, MenuBarModule); 16] {
     use MenuBarModule as M;
     [
-        (live_id!(mod_network), M::Network),
-        (live_id!(mod_bluetooth), M::Bluetooth),
-        (live_id!(mod_sound), M::Sound),
-        (live_id!(mod_battery), M::Battery),
-        (live_id!(mod_displays), M::Displays),
-        (live_id!(mod_desk_link), M::DeskLink),
-        (live_id!(mod_ai_hub), M::AiHub),
-        (live_id!(mod_devhub), M::Devhub),
-        (live_id!(mod_temps), M::Temps),
-        (live_id!(mod_gamepad), M::Gamepad),
-        (live_id!(mod_prewarm), M::O3Prewarm),
-        (live_id!(mod_vault), M::VaultLock),
-        (live_id!(mod_perf), M::PerfHud),
-        (live_id!(mod_weather), M::Weather),
-        (live_id!(mod_keyboard), M::KeyboardLayout),
-        (live_id!(mod_printers), M::Printers),
+        (id!(mod_network), M::Network),
+        (id!(mod_bluetooth), M::Bluetooth),
+        (id!(mod_sound), M::Sound),
+        (id!(mod_battery), M::Battery),
+        (id!(mod_displays), M::Displays),
+        (id!(mod_desk_link), M::DeskLink),
+        (id!(mod_ai_hub), M::AiHub),
+        (id!(mod_devhub), M::Devhub),
+        (id!(mod_temps), M::Temps),
+        (id!(mod_gamepad), M::Gamepad),
+        (id!(mod_prewarm), M::O3Prewarm),
+        (id!(mod_vault), M::VaultLock),
+        (id!(mod_perf), M::PerfHud),
+        (id!(mod_weather), M::Weather),
+        (id!(mod_keyboard), M::KeyboardLayout),
+        (id!(mod_printers), M::Printers),
     ]
 }
 
@@ -38,15 +38,15 @@ type Switch = (LiveId, fn(&OsSettings) -> bool);
 
 fn switches() -> [Switch; 9] {
     [
-        (live_id!(clock_24h), |s| s.menu_bar.clock.use_24h),
-        (live_id!(clock_weekday), |s| s.menu_bar.clock.show_weekday),
-        (live_id!(clock_date), |s| s.menu_bar.clock.show_date),
-        (live_id!(clock_seconds), |s| s.menu_bar.clock.show_seconds),
-        (live_id!(clock_week), |s| s.menu_bar.clock.show_week_number),
-        (live_id!(bar_auto_hide), |s| s.menu_bar.auto_hide_menu_bar),
-        (live_id!(battery_percent), |s| s.menu_bar.battery_percentage),
-        (live_id!(reduce_transparency), |s| s.appearance.reduce_transparency),
-        (live_id!(reduce_motion_bar), |s| s.appearance.reduce_motion),
+        (id!(clock_24h), |s| s.menu_bar.clock.use_24h),
+        (id!(clock_weekday), |s| s.menu_bar.clock.show_weekday),
+        (id!(clock_date), |s| s.menu_bar.clock.show_date),
+        (id!(clock_seconds), |s| s.menu_bar.clock.show_seconds),
+        (id!(clock_week), |s| s.menu_bar.clock.show_week_number),
+        (id!(bar_auto_hide), |s| s.menu_bar.auto_hide_menu_bar),
+        (id!(battery_percent), |s| s.menu_bar.battery_percentage),
+        (id!(reduce_transparency), |s| s.appearance.reduce_transparency),
+        (id!(reduce_motion_bar), |s| s.appearance.reduce_motion),
     ]
 }
 
@@ -57,26 +57,26 @@ fn flip(model: &mut Model, id: LiveId, on: bool) -> Option<Out> {
         f(&mut s.menu_bar.clock, on);
         OsSettingsCommand::SetClock(s.menu_bar.clock.clone())
     };
-    let command = if id == live_id!(clock_24h) {
+    let command = if id == id!(clock_24h) {
         clock(|c, on| c.use_24h = on, s)
-    } else if id == live_id!(clock_weekday) {
+    } else if id == id!(clock_weekday) {
         clock(|c, on| c.show_weekday = on, s)
-    } else if id == live_id!(clock_date) {
+    } else if id == id!(clock_date) {
         clock(|c, on| c.show_date = on, s)
-    } else if id == live_id!(clock_seconds) {
+    } else if id == id!(clock_seconds) {
         clock(|c, on| c.show_seconds = on, s)
-    } else if id == live_id!(clock_week) {
+    } else if id == id!(clock_week) {
         clock(|c, on| c.show_week_number = on, s)
-    } else if id == live_id!(bar_auto_hide) {
+    } else if id == id!(bar_auto_hide) {
         s.menu_bar.auto_hide_menu_bar = on;
         OsSettingsCommand::Patch(OsSettingsPatch { menu_bar: Some(s.menu_bar.clone()), ..Default::default() })
-    } else if id == live_id!(battery_percent) {
+    } else if id == id!(battery_percent) {
         s.menu_bar.battery_percentage = on;
         OsSettingsCommand::SetBatteryPercentage(on)
-    } else if id == live_id!(reduce_transparency) {
+    } else if id == id!(reduce_transparency) {
         s.appearance.reduce_transparency = on;
         OsSettingsCommand::SetReduceTransparency(on)
-    } else if id == live_id!(reduce_motion_bar) {
+    } else if id == id!(reduce_motion_bar) {
         s.appearance.reduce_motion = on;
         OsSettingsCommand::SetReduceMotion(on)
     } else {

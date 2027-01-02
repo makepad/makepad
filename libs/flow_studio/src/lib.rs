@@ -165,16 +165,16 @@ pub fn register(vm: &mut ScriptVm) {
 }
 
 const GROUP_CHIPS: [(LiveId, Option<Group>); 10] = [
-    (live_id!(studio_group_all), None),
-    (live_id!(studio_group_live), Some(Group::Live)),
-    (live_id!(studio_group_image), Some(Group::Image)),
-    (live_id!(studio_group_video), Some(Group::Video)),
-    (live_id!(studio_group_audio), Some(Group::Audio)),
-    (live_id!(studio_group_music), Some(Group::Music)),
-    (live_id!(studio_group_text), Some(Group::Text)),
-    (live_id!(studio_group_mesh), Some(Group::Mesh)),
-    (live_id!(studio_group_utility), Some(Group::Utility)),
-    (live_id!(studio_group_saved), Some(Group::Saved)),
+    (id!(studio_group_all), None),
+    (id!(studio_group_live), Some(Group::Live)),
+    (id!(studio_group_image), Some(Group::Image)),
+    (id!(studio_group_video), Some(Group::Video)),
+    (id!(studio_group_audio), Some(Group::Audio)),
+    (id!(studio_group_music), Some(Group::Music)),
+    (id!(studio_group_text), Some(Group::Text)),
+    (id!(studio_group_mesh), Some(Group::Mesh)),
+    (id!(studio_group_utility), Some(Group::Utility)),
+    (id!(studio_group_saved), Some(Group::Saved)),
 ];
 
 /// What happened on the page that the host must act on.

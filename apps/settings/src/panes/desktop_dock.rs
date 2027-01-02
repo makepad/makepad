@@ -15,24 +15,24 @@ const SORTS: [DesktopSort; 5] = [
 ];
 
 const DOCK_SWITCHES: [LiveId; 5] = [
-    live_id!(dock_magnify),
-    live_id!(dock_hide),
-    live_id!(dock_dots),
-    live_id!(desk_icons),
-    live_id!(desk_snap),
+    id!(dock_magnify),
+    id!(dock_hide),
+    id!(dock_dots),
+    id!(desk_icons),
+    id!(desk_snap),
 ];
 
 fn switch_value(s: &OsSettings, id: LiveId) -> bool {
     let d = &s.desktop_dock;
     match id {
-        id if id == live_id!(dock_magnify) => d.dock_magnification,
-        id if id == live_id!(dock_hide) => d.dock_auto_hide,
-        id if id == live_id!(dock_dots) => d.show_running_dots,
-        id if id == live_id!(desk_icons) => d.show_desktop_icons,
-        id if id == live_id!(desk_snap) => d.window_snap_enabled,
-        id if id == live_id!(motion) => s.appearance.reduce_motion,
-        id if id == live_id!(mouse_natural) => s.input.natural_scroll_mouse,
-        id if id == live_id!(pad_natural) => s.input.natural_scroll_touchpad,
+        id if id == id!(dock_magnify) => d.dock_magnification,
+        id if id == id!(dock_hide) => d.dock_auto_hide,
+        id if id == id!(dock_dots) => d.show_running_dots,
+        id if id == id!(desk_icons) => d.show_desktop_icons,
+        id if id == id!(desk_snap) => d.window_snap_enabled,
+        id if id == id!(motion) => s.appearance.reduce_motion,
+        id if id == id!(mouse_natural) => s.input.natural_scroll_mouse,
+        id if id == id!(pad_natural) => s.input.natural_scroll_touchpad,
         _ => s.input.tap_to_click,
     }
 }
@@ -54,7 +54,7 @@ pub fn sync(view: &View, cx: &mut Cx, model: &Model) {
     if let Some(at) = SORTS.iter().position(|p| *p == d.desktop_sort) {
         view.drop_down(cx, ids!(desk_sort)).set_selected_item(cx, at);
     }
-    for id in DOCK_SWITCHES.into_iter().chain([live_id!(motion), live_id!(mouse_natural), live_id!(pad_natural), live_id!(tap_click)]) {
+    for id in DOCK_SWITCHES.into_iter().chain([id!(motion), id!(mouse_natural), id!(pad_natural), id!(tap_click)]) {
         view.widget(cx, &[id]).check_box(cx, ids!(toggle)).set_active(cx, switch_value(&model.settings, id), Animate::No);
     }
 }
@@ -81,15 +81,15 @@ pub fn actions(view: &View, cx: &mut Cx, actions: &Actions, model: &mut Model) -
     for id in DOCK_SWITCHES {
         let Some(on) = view.widget(cx, &[id]).check_box(cx, ids!(toggle)).changed(actions) else { continue };
         let d = &mut model.settings.desktop_dock;
-        if id == live_id!(dock_hide) {
+        if id == id!(dock_hide) {
             d.dock_auto_hide = on;
             out.push(Out::Command(OsSettingsCommand::SetDockAutoHide(on)));
             continue;
         }
         match id {
-            id if id == live_id!(dock_magnify) => d.dock_magnification = on,
-            id if id == live_id!(dock_dots) => d.show_running_dots = on,
-            id if id == live_id!(desk_icons) => d.show_desktop_icons = on,
+            id if id == id!(dock_magnify) => d.dock_magnification = on,
+            id if id == id!(dock_dots) => d.show_running_dots = on,
+            id if id == id!(desk_icons) => d.show_desktop_icons = on,
             _ => d.window_snap_enabled = on,
         }
         out.push(dock_patch(&model.settings));
@@ -98,7 +98,7 @@ pub fn actions(view: &View, cx: &mut Cx, actions: &Actions, model: &mut Model) -
         model.settings.appearance.reduce_motion = on;
         out.push(Out::Command(OsSettingsCommand::SetReduceMotion(on)));
     }
-    for (id, touchpad) in [(live_id!(mouse_natural), false), (live_id!(pad_natural), true)] {
+    for (id, touchpad) in [(id!(mouse_natural), false), (id!(pad_natural), true)] {
         if let Some(on) = view.widget(cx, &[id]).check_box(cx, ids!(toggle)).changed(actions) {
             let input = &mut model.settings.input;
             if touchpad {

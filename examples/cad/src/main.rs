@@ -1037,12 +1037,12 @@ impl DrawCadMesh {
         };
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_light_dir),
+            id!(u_light_dir),
             &[light_dir.x, light_dir.y, light_dir.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_fill_dir),
+            id!(u_fill_dir),
             &[fill_dir.x, fill_dir.y, fill_dir.z],
         );
     }

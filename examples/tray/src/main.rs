@@ -35,7 +35,7 @@ script_mod! {
     }
 }
 
-const TRAY: LiveId = live_id!(tray_example);
+const TRAY: LiveId = id!(tray_example);
 
 #[derive(Script, ScriptHook)]
 pub struct App {
@@ -71,11 +71,11 @@ impl App {
             image: glyph(),
             tooltip: "Makepad tray example".into(),
             menu: vec![
-                TrayMenuItem::item(live_id!(show), "Show window"),
-                TrayMenuItem::check(live_id!(enabled), "Enabled", self.enabled),
-                TrayMenuItem::item(live_id!(post_notification), "Post a notification"),
+                TrayMenuItem::item(id!(show), "Show window"),
+                TrayMenuItem::check(id!(enabled), "Enabled", self.enabled),
+                TrayMenuItem::item(id!(post_notification), "Post a notification"),
                 TrayMenuItem::Line,
-                TrayMenuItem::item(live_id!(quit), "Quit"),
+                TrayMenuItem::item(id!(quit), "Quit"),
             ],
             dropdown: false,
         });
@@ -83,7 +83,7 @@ impl App {
 
     fn post_notification(&self, cx: &mut Cx) {
         cx.post_notification(Notification {
-            id: live_id!(tray_example_note),
+            id: id!(tray_example_note),
             title: "Tray example".into(),
             body: "Click to show the window".into(),
         });
@@ -140,15 +140,15 @@ impl AppMain for App {
                     cx.quit();
                     return;
                 }
-                if e.item == live_id!(show) {
+                if e.item == id!(show) {
                     self.ui.window(cx, ids!(main_window)).set_visible(cx, true);
-                } else if e.item == live_id!(enabled) {
+                } else if e.item == id!(enabled) {
                     self.enabled = !self.enabled;
                     self.set_tray(cx);
                     self.ui.label(cx, ids!(status)).set_text(cx, if self.enabled { "Enabled" } else { "Disabled" });
-                } else if e.item == live_id!(post_notification) {
+                } else if e.item == id!(post_notification) {
                     self.post_notification(cx);
-                } else if e.item == live_id!(quit) {
+                } else if e.item == id!(quit) {
                     cx.quit();
                 }
             }
@@ -161,7 +161,7 @@ impl AppMain for App {
                 }
                 self.ui.window(cx, ids!(main_window)).set_visible(cx, true);
             }
-            Event::NotificationClick(e) if e.id == live_id!(tray_example_note) => {
+            Event::NotificationClick(e) if e.id == id!(tray_example_note) => {
                 log!("tray: notification click {:?}", e.id);
                 self.ui.window(cx, ids!(main_window)).set_visible(cx, true);
                 if std::env::var("MAKEPAD_NOTIFY_SELFTEST").is_ok_and(|v| v == "1") {

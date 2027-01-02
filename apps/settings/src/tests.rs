@@ -226,6 +226,86 @@ fn a_page_offers_only_what_the_desktop_reports() {
     assert!(matches!(&only[1], Item::Row { first: true, last: true, .. }));
 }
 
+#[test]
+fn the_relax_cache_clears_only_where_the_desktop_can() {
+    use crate::panes::hardware::{cards, Control, PageState, Press};
+    let row = |clear: Option<CacheClear>, size: Option<&str>| {
+        let jit = JitStatus { cache_size: size.map(str::to_string), clear, ..Default::default() };
+        let model = hardware_model(HardwareStatus { jit: Some(jit), ..Default::default() });
+        let card = cards(Pane::Storage, &model, &PageState::default()).into_iter().find(|c| c.id == "card_storage").unwrap();
+        card.rows.into_iter().find(|r| r.title == "Relax cache").unwrap()
+    };
+    let button = Control::Buttons(vec![("Clear Cache", Press::Send(HardwareAction::ClearCache))]);
+    let ready = row(Some(CacheClear::Ready), Some("142.3 MB"));
+    assert_eq!((ready.note.as_str(), &ready.control), ("142.3 MB", &button));
+    assert_eq!(row(None, Some("1.0 MB")).control, Control::None);
+    assert_eq!(row(Some(CacheClear::Running), None).control, Control::None, "one clear at a time");
+    let done = row(Some(CacheClear::Done), Some("0.0 MB"));
+    assert!(done.note.starts_with("0.0 MB") && done.control == button);
+    let left = row(Some(CacheClear::Reclaiming), Some("9.0 MB"));
+    assert!(left.note.contains("open apps go later") && left.control == button);
+    let failed = row(Some(CacheClear::Failed("no store".into())), Some("142.3 MB"));
+    assert!(failed.note.ends_with("not cleared: no store") && failed.control == button);
+}
+
+/// The page as the desktop runs it: a real press on the button, and every action it makes
+/// delivered as `Event::Actions`.
+#[test]
+fn one_click_on_clear_cache_asks_once() {
+    use crate::panes::hardware::{items, Item, PageState};
+    use makepad_widgets::makepad_platform::studio::{RemoteMouseDown, RemoteMouseUp, StudioToApp};
+    use std::{cell::RefCell, rc::Rc};
+    let root = Rc::new(RefCell::new(WidgetRef::empty()));
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let (page, heard) = (root.clone(), asked.clone());
+    let mut cx = Cx::new(Box::new(move |cx, event| {
+        if let Event::Actions(actions) = event {
+            heard.borrow_mut().extend(actions.iter().filter_map(|a| match a.downcast_ref::<makepad_wm_api::WmRequest>()? {
+                makepad_wm_api::WmRequest::SettingsApply { patch_json } => HardwareAction::from_json(patch_json),
+                _ => None,
+            }));
+        }
+        let page = page.borrow().clone();
+        page.handle_event(cx, event, &mut Scope::empty());
+    }));
+    cx.init_cx_os();
+    let handles = InstanceHandles {
+        scope: InstanceScope::new(1, 1),
+        storage: cx.storage("settings.test"),
+        viewport: Viewport { size: dvec2(920.0, 640.0) },
+        replies: ReplySink::pair().0,
+    };
+    let parts = cx.with_vm(|vm| {
+        makepad_widgets::script_mod(vm);
+        SETTINGS_MODULE.register(vm);
+        SETTINGS_MODULE.create(vm, SETTINGS_MODULE.open_schema().empty_open().unwrap(), handles)
+    });
+    *root.borrow_mut() = parts.root.clone();
+
+    let status = HardwareStatus { jit: Some(JitStatus { clear: Some(CacheClear::Ready), ..Default::default() }), ..Default::default() };
+    cx.action(makepad_wm_api::WmEvent::SettingsSnapshot { settings_json: status.attach(&OsSettings::default().to_json()) });
+    cx.handle_actions();
+    parts.root.borrow_mut::<SettingsView>().unwrap().open_pane(&mut cx, Pane::Storage);
+    let mut target = ui_checks::UiCheckTarget::new(&mut cx);
+    for _ in 0..2 { target.draw(&mut cx, &parts.root, dvec2(920.0, 640.0)); }
+    let at = items(Pane::Storage, &hardware_model(status), &PageState::default(), &[]).iter()
+        .position(|i| matches!(i, Item::Row { row, .. } if row.title == "Relax cache")).unwrap();
+    let (_, row) = parts.root.portal_list(&cx, ids!(hardware_list)).get_item(at).unwrap();
+    let button = row.button(&cx, ids!(b0)).area().rect(&cx);
+    assert!(button.size.x > 0.0 && button.size.y > 0.0, "{button:?}");
+
+    let (at, window, primary) = (button.center(), CxWindowPool::id_zero(), MouseButton::PRIMARY.bits());
+    let clears = || asked.borrow().iter().filter(|a| **a == HardwareAction::ClearCache).count();
+    for clicks in 1..=2 {
+        let time = clicks as f64;
+        cx.dispatch_studio_msg(StudioToApp::MouseDown(RemoteMouseDown { x: at.x, y: at.y, time, button_raw_bits: primary, ..Default::default() }), window, dvec2(0.0, 0.0));
+        cx.dispatch_studio_msg(StudioToApp::MouseUp(RemoteMouseUp { x: at.x, y: at.y, time: time + 0.1, button_raw_bits: primary, ..Default::default() }), window, dvec2(0.0, 0.0));
+        cx.handle_actions();
+        assert_eq!(clears(), clicks, "one click, one request");
+    }
+    assert_eq!(asked.borrow().iter().filter(|a| **a == HardwareAction::Watch(true)).count(), 1, "the page is watched once");
+}
+
 /// The vault is unlocked and set up here, with a passphrase field the desktop reads from
 /// this window; nothing sends the words.
 #[test]
@@ -303,6 +383,22 @@ fn power_asks_first_and_a_tried_mode_can_be_kept() {
     assert_eq!(cards(Pane::Displays, &model, &PageState::default())[0].id, "card_confirm");
 }
 
+/// A radio the desktop cannot switch shows its network without a switch.
+#[test]
+fn wifi_has_a_switch_only_where_it_can_be_switched() {
+    use crate::panes::hardware::{cards, Control, PageState, Switch};
+    let rows = |net: NetworkStatus| {
+        let model = hardware_model(HardwareStatus { network: Some(net), ..Default::default() });
+        cards(Pane::Network, &model, &PageState::default()).remove(0).rows
+    };
+    let joined = NetworkStatus { online: Some(true), ssid: Some("Workshop".into()), signal_dbm: Some(-51), ..Default::default() };
+    let fixed = rows(joined.clone());
+    assert_eq!(fixed.len(), 2);
+    assert!(!matches!(fixed[1].control, Control::Switch(..)));
+    assert!(matches!(rows(NetworkStatus { wifi_on: Some(true), ..joined })[1].control, Control::Switch(Switch::Wifi, true)));
+    assert_eq!(rows(NetworkStatus { online: Some(true), ..Default::default() }).len(), 1);
+}
+
 #[test]
 fn switches_send_hardware_actions_or_the_saved_setting() {
     use crate::panes::hardware::{switched, Switch};
@@ -324,4 +420,42 @@ fn shown_tile_matches_default_theme_picture_after_seeding() {
     assert!(is_shown_tile(&model, "/var/wallpapers/prism_glass.jpg", false));
     assert!(!is_shown_tile(&model, "/var/wallpapers/dawn_horizon.jpg", false));
     assert!(!is_shown_tile(&model, "/var/wallpapers/prism_glass.jpg", true));
+}
+
+/// Picking a zone asks the desktop for it and shows its time at once, before the answer.
+#[test]
+fn a_picked_time_zone_shows_its_time_and_is_asked_of_the_desktop() {
+    use crate::panes::hardware::{cards, set, Control, PageState, Row};
+    use crate::panes::time_zone::ZONES;
+    use makepad_os_abi::time_zone::posix_rule;
+    assert!(ZONES.iter().all(|zone| posix_rule(zone).is_some()));
+    let mut state = PageState::default();
+    state.now = 1_784_120_700; // 2026-07-15, 13:05 UTC
+    let row = |model: &Model| -> Row {
+        cards(Pane::General, model, &state).into_iter().find(|c| c.id == "card_time").unwrap().rows.remove(0)
+    };
+    let picked = |row: &Row| -> (usize, String) {
+        let Control::Choice { labels, selected, actions } = &row.control else { panic!("a choice") };
+        assert_eq!(labels.len(), actions.len());
+        (labels.len(), labels[*selected].clone())
+    };
+    let mut model = hardware_model(HardwareStatus { time_zone: Some("UTC".into()), ..Default::default() });
+    assert_eq!(picked(&row(&model)), (ZONES.len(), "UTC \u{00b7} 13:05".into()));
+    assert_eq!(row(&model).note, "Wed 15 Jul 2026, 13:05 (UTC)");
+    let Control::Choice { labels, actions, .. } = row(&model).control else { panic!("a choice") };
+    let at = labels.iter().position(|l| l == "Amsterdam \u{00b7} 15:05").unwrap();
+    let action = HardwareAction::SetTimeZone("Europe/Amsterdam".into());
+    assert_eq!(actions[at], action);
+    assert_eq!(set(&mut model, actions[at].clone()), Out::Hardware(action));
+    assert_eq!(picked(&row(&model)), (ZONES.len(), "Amsterdam \u{00b7} 15:05".into()));
+    assert_eq!(row(&model).note, "Wed 15 Jul 2026, 15:05 \u{00b7} Europe/Amsterdam (UTC+2)");
+    // set elsewhere: a zone not listed, and a rule
+    for (zone, label, offset) in [("Asia/Kabul", "Kabul \u{00b7} 17:35", "(UTC+4:30)"), ("EST5EDT,M3.2.0,M11.1.0", "EST5EDT \u{00b7} 09:05", "(UTC\u{2212}4)")] {
+        let model = hardware_model(HardwareStatus { time_zone: Some(zone.into()), ..Default::default() });
+        assert_eq!(picked(&row(&model)), (ZONES.len() + 1, label.into()));
+        assert!(row(&model).note.ends_with(offset), "{}", row(&model).note);
+    }
+    // a desktop that does not set it offers nothing to pick
+    assert_eq!(row(&hardware_model(HardwareStatus::default())).control, Control::None);
+    assert_eq!(search("time zone")[0].cards, ["card_time"]);
 }

@@ -83,6 +83,7 @@ pub fn product(domain: Domain) -> Product {
         Domain::Sections => row(K::Data, R::Source, "data", &["sections"]),
         Domain::Garment => row(K::Data, R::Source, "data", &["garment"]),
         Domain::Multiview => row(K::Data, R::Source, "data", &["multiview"]),
+        Domain::Face => row(K::Data, R::Source, "data", &["face"]),
     }
 }
 

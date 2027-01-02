@@ -10,7 +10,7 @@ use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogActi
 use makepad_widgets::*;
 
 /// Tags our dialog, so its answer is not confused with another's.
-pub const PICK_VIDEO: LiveId = live_id!(pick_video);
+pub const PICK_VIDEO: LiveId = id!(pick_video);
 
 const VIDEO_EXTENSIONS: [&str; 12] = [
     "mp4", "mkv", "webm", "avi", "mov", "flv", "ts", "m4v", "wmv", "mpg", "mpeg", "m3u8",

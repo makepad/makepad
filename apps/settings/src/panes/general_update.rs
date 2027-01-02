@@ -1,4 +1,4 @@
-//! General & Updates: the machine, software updates, power and crash reports.
+//! General & Updates: the machine, its time zone, software updates, power and crash reports.
 
 use super::hardware::{Card, Control, Press, Row, Switch, BLUE, GRAY};
 use makepad_wm_api::os_settings::*;
@@ -52,7 +52,7 @@ fn crashes(reports: &Option<Vec<String>>, open: Option<usize>) -> Vec<Row> {
     rows
 }
 
-pub fn cards(status: &HardwareStatus, auto_update: bool, confirm: Option<&HardwareAction>, crash: Option<usize>) -> Vec<Card> {
+pub fn cards(status: &HardwareStatus, auto_update: bool, confirm: Option<&HardwareAction>, crash: Option<usize>, now: i64) -> Vec<Card> {
     let mut updates = vec![Row::new("Check for updates automatically").control(Control::Switch(Switch::AutoUpdate, auto_update))];
     updates.push(if status.can_check_update {
         Row::new("Software update").buttons(vec![("Check Now", Press::Send(HardwareAction::CheckForUpdate))])
@@ -78,6 +78,7 @@ pub fn cards(status: &HardwareStatus, auto_update: bool, confirm: Option<&Hardwa
 
     vec![
         Card::new("card_about", "About This Machine", about(&status.about)),
+        super::time_zone::card(status.time_zone.as_deref(), now),
         Card::new("card_updates", "Software Update", updates),
         Card::new("card_power", "Power & Sleep", power_rows),
         Card::new("card_crashes", "Crash Reports", crashes(&status.crashes, crash)),

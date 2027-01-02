@@ -113,7 +113,7 @@ impl Widget for FlowNodePicker {
             list.set_item_range(cx, 0, self.rows.len());
             while let Some(row) = list.next_visible_item(cx) {
                 let Some(choice) = self.rows.get(row).and_then(|index| self.choices.get(*index)) else { continue };
-                let item = list.item(cx, row, live_id!(Item));
+                let item = list.item(cx, row, id!(Item));
                 item.label(cx, ids!(name)).set_text(cx, &choice.type_name);
                 let description = choice.description.lines().next().unwrap_or("");
                 let mut summary: String = description.chars().take(44).collect();

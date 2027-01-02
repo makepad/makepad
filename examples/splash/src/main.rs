@@ -3004,7 +3004,7 @@ impl FileTreeDemo {
         let subdir_id = next_id();
         let subfile1_id = next_id();
         let subfile2_id = next_id();
-        let root_id = live_id!(root);
+        let root_id = id!(root);
 
         // Files in subdirectory
         self.file_nodes.insert(
@@ -3099,8 +3099,8 @@ impl Widget for FileTreeDemo {
         }
         while self.file_tree.draw_walk(cx, scope, walk).is_step() {
             self.file_tree
-                .set_folder_is_open(cx, live_id!(root), true, Animate::No);
-            Self::draw_file_node(cx, live_id!(root), &mut self.file_tree, &self.file_nodes);
+                .set_folder_is_open(cx, id!(root), true, Animate::No);
+            Self::draw_file_node(cx, id!(root), &mut self.file_tree, &self.file_nodes);
         }
         DrawStep::done()
     }

@@ -11,7 +11,7 @@ use makepad_widgets::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const IMPORT_DIALOG: LiveId = live_id!(settings_wallpaper_import);
+const IMPORT_DIALOG: LiveId = id!(settings_wallpaper_import);
 const TILES_PER_ROW: usize = 3;
 
 /// (the style sheet's id, whether it has a dark look)
@@ -33,27 +33,27 @@ const ACCENTS: [(AccentColor, u32); 8] = [
 
 fn accent_ids() -> [LiveId; 8] {
     [
-        live_id!(accent_blue),
-        live_id!(accent_purple),
-        live_id!(accent_pink),
-        live_id!(accent_red),
-        live_id!(accent_orange),
-        live_id!(accent_yellow),
-        live_id!(accent_green),
-        live_id!(accent_graphite),
+        id!(accent_blue),
+        id!(accent_purple),
+        id!(accent_pink),
+        id!(accent_red),
+        id!(accent_orange),
+        id!(accent_yellow),
+        id!(accent_green),
+        id!(accent_graphite),
     ]
 }
 
 fn styles() -> [(LiveId, AiWallpaperStyle); 7] {
     use AiWallpaperStyle as S;
     [
-        (live_id!(style_minimal), S::MinimalistGlass),
-        (live_id!(style_landscape), S::AlpineLandscape),
-        (live_id!(style_abstract), S::AbstractFluid),
-        (live_id!(style_architectural), S::JapaneseArchitecture),
-        (live_id!(style_nebula), S::SpaceNebula),
-        (live_id!(style_isometric), S::IsometricStudio),
-        (live_id!(style_custom), S::Custom),
+        (id!(style_minimal), S::MinimalistGlass),
+        (id!(style_landscape), S::AlpineLandscape),
+        (id!(style_abstract), S::AbstractFluid),
+        (id!(style_architectural), S::JapaneseArchitecture),
+        (id!(style_nebula), S::SpaceNebula),
+        (id!(style_isometric), S::IsometricStudio),
+        (id!(style_custom), S::Custom),
     ]
 }
 
@@ -449,9 +449,9 @@ fn tile_presses(view: &View, cx: &mut Cx, actions: &Actions, list: &[LiveId]) ->
         for (column, id) in [ids!(tile_a), ids!(tile_b), ids!(tile_c)].into_iter().enumerate() {
             let tile = item.widget(cx, id);
             if tile.view(cx, ids!(pick)).finger_up(actions).is_some_and(|up| up.is_over && up.was_tap()) {
-                pressed.push((row * TILES_PER_ROW + column, live_id!(set)));
+                pressed.push((row * TILES_PER_ROW + column, id!(set)));
             }
-            for button in [live_id!(set), live_id!(favorite), live_id!(delete)] {
+            for button in [id!(set), id!(favorite), id!(delete)] {
                 if tile.button(cx, &[button]).clicked(actions) {
                     pressed.push((row * TILES_PER_ROW + column, button));
                 }
@@ -518,15 +518,15 @@ pub fn actions(view: &View, cx: &mut Cx, actions: &Actions, model: &mut Model, s
         }
     }
     for (at, button) in tile_presses(view, cx, actions, ids!(pictures)) {
-        if let (Some(path), true) = (state.pictures.get(at).cloned(), button == live_id!(set)) {
+        if let (Some(path), true) = (state.pictures.get(at).cloned(), button == id!(set)) {
             out.push(source_command(model, WallpaperSource::Image(path)));
         }
     }
     for (at, button) in tile_presses(view, cx, actions, ids!(gallery)) {
         let Some(item) = model.ai.gallery.get(at).cloned() else { continue };
-        if button == live_id!(set) {
+        if button == id!(set) {
             out.push(source_command(model, WallpaperSource::AiGenerated(item.path)));
-        } else if button == live_id!(favorite) {
+        } else if button == id!(favorite) {
             out.push(Out::Ai(AiAction::Favorite { path: item.path, on: !item.favorite }));
         } else {
             out.push(Out::Ai(AiAction::Delete { path: item.path }));
@@ -786,11 +786,12 @@ script_mod! {
         color2: #000
         radius: 0.0
         pixel: fn(){
-            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-            let fill = mix(self.color, self.color2, self.pos.y)
-            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, max(self.radius * 0.5, 0.25))
-            sdf.fill(fill)
-            return sdf.result
+            // `Sdf2d.box` filled, written out for an upright quad.
+            let half = self.rect_size * 0.5
+            let k = min(max(self.radius, 0.5), min(half.x, half.y))
+            let q = abs(self.pos * self.rect_size - half) - half + k
+            let d = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0, 0.0))) - k
+            return Pal.premul(mix(self.color, self.color2, self.pos.y)) * clamp(-0.70710678 * d * self.draw_pass.dpi_factor, 0.0, 1.0)
         }
     }
     mod.widgets.PreviewPaintBase = #(PreviewPaint::register_widget(vm))

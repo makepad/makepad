@@ -11,6 +11,7 @@ pub mod network_bt;
 pub mod printers;
 pub mod sound;
 pub mod storage_jit;
+pub mod time_zone;
 pub mod wallpaper;
 
 use crate::wire::{AiAction, AiStatus};
@@ -82,7 +83,7 @@ impl Pane {
             Pane::Sound => "Sound",
             Pane::Network => "Network & Bluetooth",
             Pane::Printers => "Printers & Scanners",
-            Pane::Storage => "Storage & JIT",
+            Pane::Storage => "Storage & Relax",
             Pane::Privacy => "AI OS & Privacy",
             Pane::General => "General & Updates",
         }
@@ -158,13 +159,14 @@ pub const SEARCH_INDEX: &[(Pane, &str, &str)] = &[
     (Pane::Network, "card_bluetooth", "Bluetooth devices Connect"),
     (Pane::Network, "card_desklink", "Desk Link remote desktop viewers"),
     (Pane::Storage, "card_storage", "Drives Storage use Safe Eject"),
-    (Pane::Storage, "card_storage", "Relax JIT cache"),
+    (Pane::Storage, "card_storage", "Relax cache"),
     (Pane::Storage, "card_prewarm", "Relax O3 Pre-warm"),
     (Pane::Storage, "card_vault", "Encrypted vault secrets Lock Unlock"),
     (Pane::Privacy, "card_hub", "AI Hub installed models"),
     (Pane::Privacy, "card_permissions", "Camera microphone location permissions Revoke"),
     (Pane::Privacy, "card_sandbox", "Linux virtual machine sandbox"),
     (Pane::General, "card_about", "About This Machine version boot slot"),
+    (Pane::General, "card_time", "Time zone Date & Time clock local time"),
     (Pane::General, "card_updates", "Check for updates automatically"),
     (Pane::General, "card_power", "Power Sleep Restart Shut Down Battery"),
     (Pane::General, "card_crashes", "Crash Reports"),

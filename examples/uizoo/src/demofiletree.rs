@@ -163,7 +163,7 @@ impl DemoFileTree {
         self.file_nodes.clear();
 
         create_file_node(
-            Some(live_id!(root).into()),
+            Some(id!(root).into()),
             "".to_string(),
             &mut self.path_to_file_node_id,
             &mut self.file_nodes,
@@ -183,10 +183,10 @@ impl Widget for DemoFileTree {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         while self.file_tree.draw_walk(cx, scope, walk).is_step() {
             self.file_tree
-                .set_folder_is_open(cx, live_id!(root).into(), true, Animate::No);
+                .set_folder_is_open(cx, id!(root).into(), true, Animate::No);
             Self::draw_file_node(
                 cx,
-                live_id!(root).into(),
+                id!(root).into(),
                 &mut self.file_tree,
                 &self.file_nodes,
             );

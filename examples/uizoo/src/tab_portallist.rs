@@ -56,8 +56,8 @@ impl Widget for NewsFeed {
                 list.set_item_range(cx, 0, 1000);
                 while let Some(item_id) = list.next_visible_item(cx) {
                     let template = match item_id {
-                        0 => live_id!(TopSpace),
-                        _ => live_id!(Post),
+                        0 => id!(TopSpace),
+                        _ => id!(Post),
                     };
                     let item = list.item(cx, item_id, template);
                     let text = match item_id % 4 {
