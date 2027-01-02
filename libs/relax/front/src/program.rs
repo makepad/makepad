@@ -1316,6 +1316,12 @@ pub struct Program {
     /// Dependency check summaries observed for an exact set of immutable front images.
     /// Crates outside the original check selection have no recorded summary.
     pub boot_check_extras: std::sync::OnceLock<Vec<(u128, Option<u128>)>>,
+    /// Prefix of `boot_check_extras` retained across a partial collected restore so unchanged
+    /// dependency crates avoid re-scanning while `boot_check_extras` records the full crate table.
+    pub boot_check_extras_prefix: std::sync::OnceLock<Vec<(u128, Option<u128>)>>,
+    /// Encoded per-crate `CrateFacts` keyed by immutable front-image inputs, persisted across
+    /// collected restores so partial restores avoid rescanning unchanged crates for `#[track_caller]`.
+    pub boot_crate_facts: std::sync::Mutex<Vec<(u128, Vec<u8>)>>,
     /// The static defs with a `#[link_section]` among the first `.0` defs (relax-compiler
     /// sections.rs: the constructor tables are found in these; defs added since are scanned).
     pub section_statics: std::sync::OnceLock<(usize, Vec<DefId>)>,
@@ -1636,6 +1642,8 @@ impl Program {
             lines_loaded: 0,
             boot_files: usize::MAX,
             boot_check_extras: Default::default(),
+            boot_check_extras_prefix: Default::default(),
+            boot_crate_facts: Default::default(),
             exec_profile_files: Default::default(),
             imports_done: false,
             deferred_imports: Vec::new(),

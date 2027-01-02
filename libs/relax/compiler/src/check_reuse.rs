@@ -216,7 +216,7 @@ impl CrateFacts {
     pub(crate) const HAS_GLOBAL_ALLOCATOR: u8 = 2;
     pub(crate) const HAS_PANIC_HANDLER: u8 = 4;
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = W(vec![self.attrs, self.coarse_local as u8, self.tracked_local as u8, self.const_trait_impl_feature as u8]);
         w.u32(self.fns.len() as u32);
         for f in &self.fns {
@@ -230,7 +230,7 @@ impl CrateFacts {
         w.0
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = R(bytes);
         let mut facts = Self { attrs: r.u8()?, coarse_local: r.boolean()?, tracked_local: r.boolean()?,
             const_trait_impl_feature: r.boolean()?, ..Self::default() };
@@ -412,7 +412,13 @@ pub(crate) struct Reuse {
     path: PathBuf,
     store: Option<crate::store::Store>,
     after_std: Option<CheckWrite>,
+    /// Body and summary writes are certified: no untracked late input exists.
     write: bool,
+    /// Verdicts and their summaries may be written: every untracked read is a hosted proc
+    /// macro's mark, so each crate's own late list decides whether it is certified.
+    verdict_write: bool,
+    /// by crate: it or a crate below it read an untracked late input
+    closure_untracked: Vec<bool>,
     checked: Vec<u32>,
     /// parallel to `checked`
     keys: Vec<u128>,
@@ -835,6 +841,12 @@ fn known_read(kind: u8) -> bool {
     matches!(crate::sip::late_base(kind), crate::sip::LATE_FILE | crate::sip::LATE_ENV | crate::sip::LATE_CONFIG_ENV)
 }
 
+/// A late input recording that a hosted proc macro ran as host code: its value is a mark, not
+/// an input, so it certifies nothing. Every other unknown kind disqualifies the whole check.
+fn untracked_call(kind: u8, name: &str) -> bool {
+    kind == 0 && name == crate::pmhost::UNTRACKED_CALL
+}
+
 /// Indexed once per check. `keys` follows Program order for closure walks. A
 /// legacy ledger can only be lifted into a restored node with one possible owner.
 struct LateSources {
@@ -887,6 +899,13 @@ impl LateSources {
     fn snapshot(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
         let reads = self.attributed(names)?;
         reads.iter().all(|r| known_read(r.1)).then_some(reads)
+    }
+
+    /// `snapshot` keeping hosted proc macros' untracked marks: a caller decides per crate
+    /// whether its own late list holds one.
+    fn snapshot_keeping_untracked(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
+        let reads = self.attributed(names)?;
+        reads.iter().all(|r| known_read(r.1) || untracked_call(r.1, &r.2)).then_some(reads)
     }
 
     fn attributed(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
@@ -1072,7 +1091,7 @@ impl Reuse {
     pub(crate) fn open(prog: &Program, root: u32, checked: &[u32]) -> Option<Reuse> {
         let mode = crate::cache::mode_from_env(&prog.session.options)?;
         let mut r = Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode)?;
-        if r.write { r.after_std = Some(CheckWrite::default()); }
+        if r.verdict_write { r.after_std = Some(CheckWrite::default()); }
         Some(r)
     }
 
@@ -1080,7 +1099,7 @@ impl Reuse {
     /// nothing. Verify: every crate is checked, nothing stored, and the stored body verdicts are
     /// compared with the bodies' checks.
     pub(crate) fn open_in(prog: &Program, root: u32, checked: &[u32], dir: &Path, mode: crate::cache::Mode) -> Option<Reuse> {
-        let (write, verify) = (mode == crate::cache::Mode::On, mode == crate::cache::Mode::Verify);
+        let (storing, verify) = (mode == crate::cache::Mode::On, mode == crate::cache::Mode::Verify);
         let t0 = std::time::Instant::now();
         let n = prog.crates.len();
         let mut checked = checked.to_vec();
@@ -1107,21 +1126,48 @@ impl Reuse {
         let observed = sources.attributed(&crate::sip::late_inputs())
             .filter(|_| idents.iter().collect::<HashSet<_>>().len() == n);
         let tracked = observed.as_ref().is_some_and(|reads| reads.iter().all(|r| known_read(r.1)));
-        // A caller can use a previously tracked verdict if its unchecked dependency
-        // just expanded the macro again and its freshly computed interface matches
-        // exactly. Never reuse the expansion itself, a macro's code, or a body here.
-        let readable = tracked || observed.as_ref().is_some_and(|reads| reads.iter().filter(|r| !known_read(r.1)).all(|r| {
-            if r.1 != 0 || r.2 != crate::pmhost::UNTRACKED_CALL { return false; }
-            let Some(i) = sources.keys.iter().position(|k| k == &r.0) else { return false };
-            iface_of[i] && !is_checked[i] && !sources.restored.contains(&i)
-                && !prog.crates.iter().enumerate().any(|(m, c)| c.proc_macro && prog.crate_sees(m as u32, i as u32))
-        }));
+        // A hosted proc macro's mark is not an input: the check can still read and store
+        // the verdicts of crates whose own late lists hold no mark, and std's.
+        let untracked_calls_only = observed.as_ref().is_some_and(|reads| reads.iter().all(|r| known_read(r.1) || untracked_call(r.1, &r.2)));
+        // A mark of a crate outside the program cannot be scoped to any crate: no verdict is.
+        let unmapped_untracked = observed.as_ref().is_some_and(|reads| reads.iter().any(|r| !known_read(r.1)
+            && !sources.keys.iter().any(|k| k == &r.0)));
+        let readable = tracked || (untracked_calls_only && !unmapped_untracked);
         if !tracked && std::env::var_os("RELAX_CHECK_TIMES").is_some() {
-            eprintln!("check-reuse: untracked reads, attributed {}, caller verdicts eligible {readable}", observed.is_some());
+            eprintln!("check-reuse: untracked reads, attributed {}, per-crate verdicts eligible {readable}", observed.is_some());
         }
-        // Untracked reads can rule out both replay and publication. The check
+        // Any other unknown input rules out both replay and publication. The check
         // still runs in full, without hashing bodies and interfaces for the store.
         if !readable && !verify { return None; }
+        // The crates a mark was recorded for, and what it can reach: a crate whose
+        // closure holds one can see the macro's expansion; one whose parse invokes a
+        // proc macro reaching one cannot be certified by its parse key.
+        let untracked: Vec<bool> = {
+            let mut u = vec![false; n];
+            for r in observed.iter().flatten().filter(|r| !known_read(r.1)) {
+                if let Some(i) = sources.keys.iter().position(|k| k == &r.0) { u[i] = true; }
+            }
+            u
+        };
+        let propagate = |seed: &[bool]| -> Vec<bool> {
+            let mut reached = seed.to_vec();
+            loop {
+                let mut changed = false;
+                for c in 0..n {
+                    if reached[c] { continue; }
+                    if prog.crates[c].deps.iter().any(|&(_, d)| reached.get(d as usize).copied().unwrap_or(false)) {
+                        reached[c] = true;
+                        changed = true;
+                    }
+                }
+                if !changed { break; }
+            }
+            reached
+        };
+        let closure_untracked = propagate(&untracked);
+        let pm_untracked: Vec<bool> = (0..n).map(|c| prog.crates[c].proc_macro && closure_untracked[c]).collect();
+        let parse_reaches_untracked_pm = propagate(&pm_untracked);
+        let parse_untracked: Vec<bool> = (0..n).map(|c| untracked[c] || parse_reaches_untracked_pm[c]).collect();
         let heads: Vec<u128> = (0..n as u32).map(|c| head_hash(prog, c, &idents)).collect();
         let skipped = skipped_files(prog, None);
         let text_files = crate_files(prog, &skipped);
@@ -1129,20 +1175,21 @@ impl Reuse {
         let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
         let env = env_key(prog);
         let set = set_key(recipe_ident(prog, root), checked.iter().map(|&c| recipe_ident(prog, c)).collect());
-        let write = write && tracked;
+        let write = storing && tracked;
+        let verdict_write = storing && readable;
         let path = store_path(dir, set);
-        let store = if verify { None } else { open_check_store(&path, write) };
+        let store = if verify { None } else { open_check_store(&path, verdict_write) };
         // The active set includes a local fact record per crate, a cached interface per
         // table and a std-clean record. Copy hit payloads only for an upcoming compaction.
         let tables = iface_of.iter().filter(|&&of| of).count();
         // (and a digest per file of the crates whose digests are stored by file)
         let digest_files: usize = crates.iter().enumerate().filter(|(c, f)| (iface_of[*c] || is_checked[*c]) && f.files.len() >= FILE_DIGEST_FILES).map(|(_, f)| f.files.len()).sum();
         let budget = 8 * checked.len() + 2 * tables + 64 + n + tables + 1 + digest_files;
-        let drop_all = write && store.as_ref().is_some_and(|s| s.index.len() > budget);
+        let drop_all = verdict_write && store.as_ref().is_some_and(|s| s.index.len() > budget);
         let mut summaries = Summaries::default();
         let mut digests = Digests::new(prog, crates, &skipped);
-        let parse_keys: Vec<_> = digests.crates.iter().map(|c|
-            if verify || !tracked { None } else { crate_parse_key(prog, c) }).collect();
+        let parse_keys: Vec<_> = digests.crates.iter().enumerate().map(|(c, files)|
+            if verify || parse_untracked.get(c).copied().unwrap_or(true) { None } else { crate_parse_key(prog, files) }).collect();
         let mut fact_hits = 0;
         let mut attr_masks = vec![u8::MAX; n];
         let facts: Vec<_> = parse_keys.iter().enumerate().map(|(c, &key)| {
@@ -1152,13 +1199,15 @@ impl Reuse {
                 return facts;
             }
             let facts = CrateFacts::read(prog, c, &digests.crates[c].files, true);
-            if let Some(key) = key.filter(|_| write) {
+            if let Some(key) = key.filter(|_| verdict_write) {
                 summaries.new.push(crate::pack::NewEntry { key, kind: KIND_CRATE_FACTS, payload: facts.encode() });
             }
             facts
         }).collect();
         let places = crate::cache::places_crates(prog, &facts);
-        if !verify && tracked { digests.keyed(prog, (0..n).filter(|&c| iface_of[c] || is_checked[c]), &places); }
+        if !verify && readable {
+            digests.keyed(prog, (0..n).filter(|&c| (iface_of[c] || is_checked[c]) && !parse_untracked[c]), &places);
+        }
         let mut ifaces = vec![0; n];
         let mut missing = Vec::new();
         let mut iface_keys = vec![None; n];
@@ -1178,7 +1227,7 @@ impl Reuse {
         for &c in &missing {
             let c = c as usize;
             ifaces[c] = digests.iface(c, heads[c], &anchors);
-            if let Some(key) = iface_keys[c].filter(|_| write) {
+            if let Some(key) = iface_keys[c].filter(|_| verdict_write) {
                 summaries.new.push(crate::pack::NewEntry { key, kind: KIND_IFACE, payload: ifaces[c].to_le_bytes().to_vec() });
             }
         }
@@ -1219,10 +1268,11 @@ impl Reuse {
         let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some();
         // (its folders as its own files print them: a stored path is read back in this spelling)
         anchors.learn_printed(prog.file_paths.iter().map(String::as_str));
-        let checkout = if write { crate::cache::CheckoutText::of(&anchors) } else { None };
+        let checkout = if verdict_write { crate::cache::CheckoutText::of(&anchors) } else { None };
         let mut r = Reuse {
             attr_masks, defs_at_open: prog.defs.len(),
-            path, store: None, after_std: None, write, hit: vec![false; checked.len()], raw: vec![None; checked.len()],
+            path, store: None, after_std: None, write, verdict_write, closure_untracked,
+            hit: vec![false; checked.len()], raw: vec![None; checked.len()],
             vkeys: vec![0; checked.len()], late_names: vec![None; checked.len()], keys, checked, closures, iface_of, places,
             stored: Vec::new(), run_key, run_hit: false, idents, texts, parse_keys, heads, ifaces, summaries, table_stored: vec![false; n],
             digests, tables: (0..n).map(|_| None).collect(), deps, restore: Vec::new(), drop_all, sig_clean: false, t_keys: Default::default(),
@@ -1262,6 +1312,11 @@ impl Reuse {
             let mut changed: Vec<(usize, Verdict, Vec<(u32, u128)>)> = Vec::new();
             for j in 0..r.checked.len() {
                 let crate_name = prog.syms.str(prog.crates[r.checked[j] as usize].name);
+                // Its closure can see an untracked expansion: no stored verdict certifies it.
+                if r.closure_untracked.get(r.checked[j] as usize).copied().unwrap_or(true) {
+                    if trace { eprintln!("check-reuse-trace: {}: its closure reaches an untracked proc macro", crate_name); }
+                    continue;
+                }
                 let Some((KIND_LATE, names)) = store.get_checked(late_key(r.keys[j])) else {
                     if trace { eprintln!("check-reuse-trace: {}: no verdict under its key", crate_name); }
                     continue;
@@ -1270,6 +1325,11 @@ impl Reuse {
                     if trace { eprintln!("check-reuse-trace: {}: its verdict is another worktree's", crate_name); }
                     continue;
                 };
+                // A mark is no input: a verdict resting on it cannot be reused.
+                if late.iter().any(|(_, k, name)| untracked_call(*k, name)) {
+                    if trace { eprintln!("check-reuse-trace: {}: its verdict rests on an untracked proc macro", crate_name); }
+                    continue;
+                }
                 let Some(late) = late.into_iter().map(|(c, k, name)| {
                     let h = match late_memo.entry((c.clone(), k, name.clone())) {
                         std::collections::hash_map::Entry::Occupied(e) => *e.get(),
@@ -1446,7 +1506,7 @@ impl Reuse {
     /// when `sig_clean`. Nothing when a diagnostic belongs to no checked crate, or anything was
     /// accepted only in relaxed Rust (its report is the whole check's).
     pub(crate) fn record(&mut self, prog: &Program, entries: &[Entry], flags: &[u8]) {
-        if !self.write { return; }
+        if !self.verdict_write { return; }
         let verbose = prog.session.options.verbose;
         if relax_types::borrowck::relaxed_pending() || crate::relaxed::pending() {
             if verbose { eprintln!("relax check: verdicts not stored: sites accepted only in relaxed Rust"); }
@@ -1473,7 +1533,7 @@ impl Reuse {
         }
         let stages: Vec<Stage> = entries.iter().map(|e| e.stage).collect();
         let groups = crate::check_order::groups_at(prog, &stages);
-        let Some(late) = self.reads(&crate::sip::late_inputs()) else { return };
+        let Some(late) = self.reads(&crate::sip::late_inputs(), true) else { return };
         // the names the text of each crate that did not hit writes (its fragments' and expansions'
         // among them)
         let fresh: Vec<usize> = (0..self.checked.len()).filter(|&j| !self.hit[j]).collect();
@@ -1486,11 +1546,21 @@ impl Reuse {
         let mut text_names = crate::cache::text_names(prog, &files).into_iter();
         let stow = Stow::new(&self.anchors, self.checkout.as_ref(), prog.file_paths.iter().map(String::as_str));
         let mut new: Vec<crate::pack::NewEntry> = Vec::new();
+        // every crate that did not hit has a verdict to store: a skipped one leaves the
+        // check incomplete (no run record, no warm mark for the next check)
+        let mut stored_all = true;
         for j in 0..self.checked.len() {
             if self.hit[j] { continue; }
             let written = text_names.next().unwrap_or_default();
             let c = self.checked[j];
             let mine = self.late_of(prog, j, &late);
+            // Its verdict would rest on a mark no input certifies: keep none of it.
+            if self.closure_untracked.get(c as usize).copied().unwrap_or(true)
+                || mine.iter().any(|(_, kind, name, _)| untracked_call(*kind, name)) {
+                stored_all = false;
+                if prog.session.options.verbose { eprintln!("relax check: verdict not stored for {}: an untracked proc macro", prog.syms.str(prog.crates[c as usize].name)); }
+                continue;
+            }
             // the other crates its diagnostics point into (their text: positions and the mod chains)
             let mut refs: Vec<(u128, u128)> = Vec::new();
             for &i in &per[j] {
@@ -1522,7 +1592,7 @@ impl Reuse {
             if !self.restore[j] { continue; }
             if let Some(p) = self.raw[j].take() { new.push(crate::pack::NewEntry { key: self.vkeys[j], kind: KIND_CRATE, payload: p }); }
         }
-        if self.sig_clean {
+        if self.sig_clean && stored_all {
             new.push(crate::pack::NewEntry { key: self.run_key, kind: KIND_RUN, payload: VERSION.to_le_bytes().to_vec() });
             // (with the verdicts above: the store holds one of every checked crate now)
             new.push(crate::pack::NewEntry { key: warm_key(self.env, self.set), kind: KIND_ENV_WARM, payload: VERSION.to_le_bytes().to_vec() });
@@ -1554,7 +1624,7 @@ impl Reuse {
         // (the body blobs' tables, but one written above)
         let tables: HashSet<u128> = new.iter().filter(|e| e.kind == KIND_TABLE).map(|e| e.key).collect();
         new.extend(self.bodies_tables.drain(..).filter(|e| !tables.contains(&e.key)));
-        self.append(CheckWrite { entries: new, compact: drop_all, complete: self.sig_clean }, verbose);
+        self.append(CheckWrite { entries: new, compact: drop_all, complete: self.sig_clean && stored_all }, verbose);
     }
 
     /// `record` stored every verdict and the run record (`complete`).
@@ -1562,8 +1632,8 @@ impl Reuse {
 
     /// Include dependencies read only by a hit's lazy bodies. No single snapshot
     /// certifies a check that saw two values for the same node, kind and input.
-    fn reads(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
-        let mut reads = self.sources.snapshot(names)?;
+    fn reads(&self, names: &[LateRead], keep_untracked: bool) -> Option<Vec<LateRead>> {
+        let mut reads = if keep_untracked { self.sources.snapshot_keeping_untracked(names)? } else { self.sources.snapshot(names)? };
         if self.late.is_empty() { return Some(reads); }
         reads.extend_from_slice(&self.late);
         reads.sort_unstable();
@@ -1612,8 +1682,9 @@ impl Reuse {
     /// read, sorted; `late`: every late input it read (`sip::late_inputs`).
     pub(crate) fn late_inputs_of(&self, prog: &Program, c: u32, late: &[(String, u8, String, u128)]) -> Vec<(String, u8, String, u128)> {
         let Ok(j) = self.checked.binary_search(&c) else { return Vec::new() };
-        // put_bodies discards the entire batch if provenance is incomplete.
-        let Some(reads) = self.reads(late) else { return Vec::new() };
+        // put_bodies discards the entire batch if provenance is incomplete, and stores
+        // nothing while an untracked mark exists (writes() is false).
+        let Some(reads) = self.reads(late, false) else { return Vec::new() };
         let mut v: Vec<_> = self.late_of(prog, j, &reads).into_iter().cloned().collect();
         v.sort_unstable();
         v
@@ -1651,6 +1722,8 @@ impl Reuse {
     /// (a blob stored under other interfaces replays what they do not reach: `body_dirty`). The
     /// crate's file digests are kept (`digest`).
     pub(crate) fn body_base(&mut self, prog: &Program, c: u32) -> Option<BodyBase> {
+        // A body verdict under a crate that can see an untracked expansion is not certified.
+        if self.closure_untracked.get(c as usize).copied().unwrap_or(true) { return None; }
         let j = self.checked.binary_search(&c).ok()?;
         let k = c as usize;
         let added: Vec<_> = (self.digests.open_files..prog.files.len()).filter(|&f| prog.file_crate.get(f) == Some(&c)).collect();
@@ -1735,7 +1808,7 @@ impl Reuse {
     /// the table of each interface they were checked against (`ifaces`: (crate, interface) of
     /// every blob) the store does not hold.
     pub(crate) fn put_bodies(&mut self, prog: &Program, new: Vec<(u128, Vec<u8>)>, keep: Vec<(u128, Vec<u8>)>, ifaces: &[(u32, u128)]) {
-        if !self.write || self.reads(&crate::sip::late_inputs()).is_none() { return; }
+        if !self.write || self.reads(&crate::sip::late_inputs(), false).is_none() { return; }
         self.bodies_new = new;
         self.bodies_keep = keep;
         let want: Vec<(u32, u128)> = ifaces.iter().copied().filter(|&(c, iface)| self.drop_all
@@ -1751,10 +1824,17 @@ impl Reuse {
 
     /// A check with errors still stores its clean bodies and immutable parse summaries.
     pub(crate) fn flush_bodies(&mut self, verbose: bool) {
-        if !self.write || self.verify || self.reads(&crate::sip::late_inputs()).is_none() { return; }
-        let mut new: Vec<crate::pack::NewEntry> = self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }).collect();
-        new.append(&mut self.bodies_tables);
-        new.append(&mut self.summaries.new);
+        if self.verify { return; }
+        let mut new: Vec<crate::pack::NewEntry> = Vec::new();
+        // Body verdicts need complete late provenance and certified writes.
+        if self.write {
+            if self.reads(&crate::sip::late_inputs(), false).is_none() { return; }
+            new.extend(self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }));
+            new.append(&mut self.bodies_tables);
+        }
+        // Summaries are keyed by their own certified inputs (parse keys, std's closure):
+        // an untracked mark elsewhere keeps them.
+        if self.verdict_write { new.append(&mut self.summaries.new); }
         if new.is_empty() { return; }
         self.append(CheckWrite { entries: new, ..Default::default() }, verbose);
     }
@@ -1783,6 +1863,8 @@ impl Reuse {
     }
 
     pub(crate) fn std_clean_key(&self, prog: &Program, root: u32, std: &[u32], collected: Option<&crate::cache::CollectedCache>) -> Option<u128> {
+        // std's clean verdict rests on its whole closure: an untracked mark there certifies nothing.
+        if std.iter().any(|&k| self.closure_untracked.get(k as usize).copied().unwrap_or(true)) { return None; }
         if self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std) { return None; }
         let mut h = Sip128::new();
         h.str("relax-check-std-clean");
@@ -1839,7 +1921,8 @@ impl Reuse {
 
     /// Called only after std passed. A body may have discovered late inputs during its check.
     pub(crate) fn record_std_clean(&mut self, key: u128, prog: &Program, std: &[u32]) {
-        if !self.write || self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std)
+        if !self.verdict_write || self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std)
+            || std.iter().any(|&k| self.closure_untracked.get(k as usize).copied().unwrap_or(true))
             || relax_types::borrowck::relaxed_pending() || crate::relaxed::pending() { return; }
         let mut names = HashSet::new();
         let mut keys = HashSet::new();
@@ -1850,8 +1933,9 @@ impl Reuse {
             }
         }
         if crate::sip::late_moved().iter().any(|(c, ..)| names.contains(c.as_str())) { return; }
-        let Some(mut late) = self.sources.snapshot(&crate::sip::late_inputs()) else { return };
+        let Some(mut late) = self.sources.snapshot_keeping_untracked(&crate::sip::late_inputs()) else { return };
         late.retain(|(c, ..)| keys.contains(c.as_str()));
+        if late.iter().any(|(_, kind, name, _)| untracked_call(*kind, name)) { return; }
         let (tree, late) = self.stow_late(late);
         let mut w = W(Vec::new());
         w.u128(tree);
@@ -2177,7 +2261,7 @@ impl Early {
             if verbose { eprintln!("relax check: early record not stored: {} is not the certificate's", p); }
             return;
         }
-        let Some(mut late) = reuse.reads(&crate::sip::late_inputs()) else { return };
+        let Some(mut late) = reuse.reads(&crate::sip::late_inputs(), false) else { return };
         late.sort_unstable();
         late.dedup();
         let mut stores: Vec<String> = crate::store::live().into_iter().map(|p| p.display().to_string()).collect();

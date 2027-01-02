@@ -2427,6 +2427,13 @@ impl Incr2b {
 }
 
 impl Incr2bRun {
+    /// The crates a check reports as unchanged since a passing check (0 when it reuses none: no
+    /// line is printed then).
+    fn hits(&self) -> usize {
+        let Some(l) = self.stderr.lines().rev().find(|l| l.contains("crates unchanged since a passing check")) else { return 0 };
+        l.strip_prefix("relax check: ").and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).expect(&self.stderr)
+    }
+
     fn summary_hits(&self) -> ((usize, usize), (usize, usize)) {
         let row = self.stderr.lines().rev().find_map(|s| s.strip_prefix("relax check: reuse summaries: ")).expect(&self.stderr);
         let (facts, ifaces) = row.split_once(" crate facts, ").unwrap();
@@ -2435,18 +2442,44 @@ impl Incr2bRun {
     }
 }
 
+/// A hosted proc macro's mark is not an input: the store stays open, the crate that ran it gets
+/// no verdict (cold or warm), a clean sibling records and hits its own, and std's clean record
+/// is still made and found. Editing the sibling, or a crate it depends on, still misses it.
 #[test]
-fn untracked_macro_in_the_checked_crate_skips_verdict_keys() {
-    isolated_test!(untracked_macro_in_the_checked_crate_skips_verdict_keys);
+fn untracked_macro_in_the_checked_crate_keeps_the_store_and_skips_only_its_verdict() {
+    isolated_test!(untracked_macro_in_the_checked_crate_keeps_the_store_and_skips_only_its_verdict);
     use crate::cache::Mode;
     let ws = Incr2b::new("incr2c-untracked", "pub fn f() {}", "pub fn g() {}", "pub fn h() {}");
-    let (prog, crates) = ws.imaged_chain();
-    let open = |mode| crate::check_reuse::Reuse::open_in(&prog, crates[2], &crates, &ws.0.join("store"), mode);
-    assert!(open(Mode::On).is_some());
+    let (mut prog, crates) = ws.imaged_chain();
+    let store = ws.0.join("store");
+    let open = |prog: &crate::program::Program, mode: Mode| crate::check_reuse::Reuse::open_in(prog, crates[2], &crates, &store, mode);
+    assert!(open(&prog, Mode::On).is_some());
     crate::crates::note_late_input_in(None, "app_pkg", 0, crate::pmhost::UNTRACKED_CALL, Some(crate::pmhost::UNTRACKED_MARK));
-    assert!(open(Mode::On).is_none());
-    assert!(open(Mode::ReadOnly).is_none());
-    assert!(open(Mode::Verify).is_some());
+    assert!(open(&prog, Mode::ReadOnly).is_some(), "read-only keeps the store open too");
+    let mut first = open(&prog, Mode::On).expect("the store stays open for a hosted macro's mark");
+    assert!(!first.is_hit(crates[2]), "the crate that ran the macro has no verdict");
+    let std_crates: [u32; 0] = [];
+    let std_key = first.std_clean_key(&prog, crates[2], &std_crates, None).expect("std's key does not rest on the app's mark");
+    first.sig_clean = true;
+    first.record(&prog, &[], &[]);
+    first.record_std_clean(std_key, &prog, &std_crates);
+    first.flush_bodies(false);
+    let mut warm = open(&prog, Mode::On).expect("warm");
+    assert!(!warm.is_hit(crates[2]), "still no verdict for app_pkg");
+    assert!(warm.is_hit(crates[1]) && warm.is_hit(crates[0]), "mid and dep recorded and hit their verdicts");
+    assert!(warm.std_clean_hit(Some(std_key)), "std's clean record survives the app's mark");
+    // the dep mid depends on edited: mid's interface-keyed closure changed
+    let session = prog.session.clone();
+    let dep = prog.file_crate.iter().position(|&c| c == crates[0]).unwrap();
+    prog.files[dep] = std::sync::Arc::new(crate::parser::parse_owned(&session, b"pub fn f() {}\npub fn dep_changed() {}".to_vec(), 2021).unwrap());
+    let after_dep = open(&prog, Mode::On).expect("dep edited");
+    assert!(!after_dep.is_hit(crates[0]) && !after_dep.is_hit(crates[1]), "a shared dep's edit reaches both");
+    // the clean sibling edited: its text is in its key, so it misses again
+    let mid = prog.file_crate.iter().position(|&c| c == crates[1]).unwrap();
+    prog.files[mid] = std::sync::Arc::new(crate::parser::parse_owned(&session, b"pub fn f() {}\npub fn changed() {}".to_vec(), 2021).unwrap());
+    let edited = open(&prog, Mode::On).expect("edited");
+    assert!(!edited.is_hit(crates[1]), "the edited sibling misses");
+    assert!(!edited.is_hit(crates[0]), "its dep is still the edited one");
 }
 
 #[test]
@@ -2592,6 +2625,24 @@ fn incr2c_fresh_crate_hitting_iface_cache_materializes_digests_for_body_base() {
     assert!(before_load.body_base(&prog, mid).is_none(), "a body verdict cannot cover declarations outside its opening interface");
     let changed = ws.check(&[]);
     ws.agrees_with_a_check_of_every_crate(&changed, "mid's late input changed");
+}
+
+/// A workspace check where the app runs a hosted proc macro: the app gets no verdict, the clean
+/// sibling hits its own on the next check, and std's clean record is made and found.
+#[test]
+fn incr2c_untracked_macro_in_app_keeps_a_clean_siblings_and_stds_verdicts() {
+    if !incr2b_parent() { return; }
+    let ws = Incr2b::new("incr2c-untracked-std", "pub fn value() -> u32 { 3 }",
+        "#[pm::same]\npub fn top() -> u32 { mid::value() }\n", "pub fn dep() {}").with_pm();
+    let workspace = [(APP_WORKSPACE, "1")];
+    let cold = ws.check(&workspace);
+    assert_eq!(cold.code, 0, "{}", cold.stderr);
+    assert_eq!(cold.hits(), 0, "{}", cold.stderr);
+    assert!(cold.stderr.contains("an untracked proc macro"), "the app's hosted macro is untracked: {}", cold.stderr);
+    let warm = ws.check(&workspace);
+    assert_eq!(warm.code, 0, "{}", warm.stderr);
+    assert!(warm.std_hit(), "std's verdict survives the app's untracked macro: {}", warm.stderr);
+    assert_eq!(warm.hits(), 1, "mid hits, app_pkg has no verdict: {}", warm.stderr);
 }
 
 #[test]

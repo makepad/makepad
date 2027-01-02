@@ -354,7 +354,10 @@ impl Program {
         self.global_asms.retain(|&(f, _, m)| (f as usize) < s.files && (m as usize) < s.mods);
         self.lines_loaded = s.lines;
         self.reload = OnceLock::new();
-        self.block_mods.retain(|(f, _), m| (*f as usize) < s.files && (*m as usize) < s.mods);
+        // Every mod >= s.mods belongs to a dropped crate (checked above), so no retained
+        // file < s.files owns a dropped block mod; `remove_from` drops the suffix without
+        // decoding the retained rows of `block_mods`.
+        self.block_mods.remove_from((s.files as u128) << 32);
         self.block_owner.remove_from(s.mods as u128);
         self.item_defs.remove_from((s.files as u128) << 32);
         self.imports_of_module.retain(|m, _| (*m as usize) < s.mods);
